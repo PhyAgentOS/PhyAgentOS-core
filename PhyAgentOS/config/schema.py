@@ -452,7 +452,8 @@ class GatewayConfig(Base):
 class WebSearchConfig(Base):
     """Web search tool configuration."""
 
-    api_key: str = ""  # Brave Search API key
+    provider: str = "brave"  # brave or keenable
+    api_key: str = ""  # Brave Search API key, or optional Keenable API key
     max_results: int = 5
 
 

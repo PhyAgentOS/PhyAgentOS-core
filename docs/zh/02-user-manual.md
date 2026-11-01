@@ -302,6 +302,16 @@ docker compose run --rm phyagentos-cli agent --provider openai --model gpt-5 --r
 `PAOS_RESOURCE_REGISTRY_URL` 提供 Registry URL；空 URL 只允许本地 Bundle 或显式静态
 index。启动 PAOS 不会下载 Skill。
 
+**网页搜索。** Agent 的 `web_search` 工具默认使用 Brave Search：在 `tools.web.search.apiKey`
+中填写 key，或设置 `BRAVE_API_KEY`。如需改用 [Keenable](https://keenable.ai)，将
+`tools.web.search.provider` 设为 `keenable`。它无需 key 即可使用，但速率限制较低；在
+`tools.web.search.apiKey` 或 `KEENABLE_API_KEY` 中提供 key 可提高限额。`tools.web.proxy`
+对两种 provider 都生效。
+
+```json
+{"tools": {"web": {"search": {"provider": "keenable"}}}}
+```
+
 ## 3. 安装并运行 Skill Runtime
 
 使用已配置 Registry 或 schema v3 静态 package index：
