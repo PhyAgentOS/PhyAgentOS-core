@@ -40,7 +40,7 @@ from rich.text import Text
 from PhyAgentOS import __logo__, __version__
 from PhyAgentOS.config.paths import get_workspace_path
 from PhyAgentOS.config.schema import Config
-from PhyAgentOS.utils.helpers import sync_workspace_templates
+from PhyAgentOS.utils.helpers import detect_image_mime, sync_workspace_templates
 
 app = typer.Typer(
     name="paos",
@@ -699,6 +699,10 @@ def agent(
     provider: str | None = typer.Option(None, "--provider", help="Provider for this process"),
     model: str | None = typer.Option(None, "--model", help="Model for this process"),
     reasoning_effort: str | None = typer.Option(None, "--reasoning-effort", help="Model-supported effort: minimal, low, medium, high, xhigh, max; none uses model default"),
+    attachments: list[Path] | None = typer.Option(
+        None, "--attach-image", exists=True, dir_okay=False, readable=True,
+        help="Attach a PNG, JPEG, GIF or WebP file to --message. Repeat to attach more images.",
+    ),
 ):
     """Interact with the agent directly."""
     from loguru import logger
@@ -709,9 +713,39 @@ def agent(
     from PhyAgentOS.cron.service import CronService
     from PhyAgentOS.embodiment_registry import EmbodimentRegistry
 
+    if attachments and not message:
+        raise typer.BadParameter("requires --message", param_hint="--attach-image")
+
     config = _apply_startup_overrides(
         _load_command_config(config, workspace), provider, model, reasoning_effort,
     )
+    workspace_root = (
+        config.workspace_path.resolve() if attachments and config.tools.restrict_to_workspace else None
+    )
+    media: list[str] = []
+    for attachment in attachments or ():
+        path = attachment.resolve()
+        if workspace_root is not None and not path.is_relative_to(workspace_root):
+            raise typer.BadParameter(
+                "Image is outside the workspace", param_hint="--attach-image",
+            )
+        if not path.is_file():
+            raise typer.BadParameter(
+                f"Expected a regular image file: {path}", param_hint="--attach-image",
+            )
+        try:
+            with path.open("rb") as image:
+                mime = detect_image_mime(image.read(12))
+        except OSError as exc:
+            raise typer.BadParameter(
+                f"Cannot read image file: {path}", param_hint="--attach-image",
+            ) from exc
+        if mime is None:
+            raise typer.BadParameter(
+                f"Expected a PNG, JPEG, GIF or WebP image: {path}", param_hint="--attach-image",
+            )
+        media.append(str(path))
+
     _print_deprecated_memory_window_notice(config)
     registry = EmbodimentRegistry(config)
     if registry.is_fleet:
@@ -784,7 +818,9 @@ def agent(
         async def run_once():
             try:
                 with _thinking_ctx():
-                    response = await agent_loop.process_direct(message, session_id, on_progress=_cli_progress)
+                    response = await agent_loop.process_direct(
+                        message, session_id, on_progress=_cli_progress, media=media,
+                    )
                 _print_agent_response(response, render_markdown=markdown)
             finally:
                 agent_loop.stop()
