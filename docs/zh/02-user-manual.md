@@ -365,6 +365,15 @@ paos agent -m "检查运动 Tool context，将夹爪向前移动 5 cm，并验�
 paos gateway
 ```
 
+使用支持图像输入的模型时，可以在单条 `--message` 中重复指定 `--attach-image`，将本地图片
+按命令行中的顺序随消息一起发送。CLI 支持 PNG、JPEG、GIF 和 WebP。开启
+`tools.restrictToWorkspace` 时，每个文件都必须位于当前工作区内。
+
+```bash
+paos agent -m "对比这两张工作台照片" \
+  --attach-image front.jpg --attach-image side.png
+```
+
 ## 5. 检查 Tool context
 
 调用 Tool 前使用 `forge_tool_context(tool_id)`。它返回 ToolSpec，以及实时 binding、
