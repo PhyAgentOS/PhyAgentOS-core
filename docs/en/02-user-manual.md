@@ -326,6 +326,16 @@ The active Skill Runtime manifest is the only source of the Gateway URL. The Reg
 be supplied with `PAOS_RESOURCE_REGISTRY_URL`; an empty URL permits only local bundles or an
 explicit static index. Starting PAOS never downloads a Skill.
 
+**Web search.** The Agent's `web_search` tool uses Brave Search by default: put a key in
+`tools.web.search.apiKey` or export `BRAVE_API_KEY`. To use [Keenable](https://keenable.ai)
+instead, set `tools.web.search.provider` to `keenable`. It works without a key at a lower rate
+limit; a key in `tools.web.search.apiKey` or `KEENABLE_API_KEY` raises the limit.
+`tools.web.proxy` applies to both providers.
+
+```json
+{"tools": {"web": {"search": {"provider": "keenable"}}}}
+```
+
 ## 3. Install and run a Skill Runtime
 
 Use a configured Registry or a schema-v3 static package index:

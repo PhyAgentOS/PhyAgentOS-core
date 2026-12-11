@@ -15,6 +15,8 @@ from PhyAgentOS.agent.tools.base import Tool
 # Shared constants
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_2) AppleWebKit/537.36"
 MAX_REDIRECTS = 5  # Limit redirects to prevent DoS attacks
+KEENABLE_SEARCH_URL = "https://api.keenable.ai/v1/search"
+KEENABLE_SNIPPET_MAX_CHARS = 1000  # Keenable snippets are raw page text; keep results compact
 
 
 def _strip_tags(text: str) -> str:
@@ -45,7 +47,7 @@ def _validate_url(url: str) -> tuple[bool, str]:
 
 
 class WebSearchTool(Tool):
-    """Search the web using Brave Search API."""
+    """Search the web using Brave Search API (default) or Keenable."""
 
     name = "web_search"
     description = "Search the web. Returns titles, URLs, and snippets."
@@ -58,10 +60,17 @@ class WebSearchTool(Tool):
         "required": ["query"]
     }
 
-    def __init__(self, api_key: str | None = None, max_results: int = 5, proxy: str | None = None):
+    def __init__(
+        self,
+        api_key: str | None = None,
+        max_results: int = 5,
+        proxy: str | None = None,
+        provider: str = "brave",
+    ):
         self._init_api_key = api_key
         self.max_results = max_results
         self.proxy = proxy
+        self.provider = provider
 
     @property
     def api_key(self) -> str:
@@ -69,6 +78,15 @@ class WebSearchTool(Tool):
         return self._init_api_key or os.environ.get("BRAVE_API_KEY", "")
 
     async def execute(self, query: str, count: int | None = None, **kwargs: Any) -> str:
+        provider = (self.provider or "brave").strip().lower()
+        if provider == "keenable":
+            return await self._search_keenable(query, count)
+        if provider != "brave":
+            return (
+                f"Error: unknown web search provider '{self.provider}'. Set "
+                "tools.web.search.provider to 'brave' or 'keenable'."
+            )
+
         if not self.api_key:
             return (
                 "Error: Brave Search API key not configured. Set it in "
@@ -98,6 +116,53 @@ class WebSearchTool(Tool):
                 if desc := item.get("description"):
                     lines.append(f"   {desc}")
             return "\n".join(lines)
+        except httpx.ProxyError as e:
+            logger.error("WebSearch proxy error: {}", e)
+            return f"Proxy error: {e}"
+        except Exception as e:
+            logger.error("WebSearch error: {}", e)
+            return f"Error: {e}"
+
+    async def _search_keenable(self, query: str, count: int | None) -> str:
+        """Search with Keenable. Works without a key; a key lifts the rate limits."""
+        api_key = self._init_api_key or os.environ.get("KEENABLE_API_KEY", "")
+        headers = {"Content-Type": "application/json", "X-Keenable-Title": "PhyAgentOS"}
+        url = KEENABLE_SEARCH_URL
+        if api_key:
+            headers["X-API-Key"] = api_key
+        else:
+            url += "/public"
+
+        try:
+            n = min(max(count or self.max_results, 1), 10)
+            logger.debug("WebSearch: {}", "proxy enabled" if self.proxy else "direct connection")
+            async with httpx.AsyncClient(proxy=self.proxy) as client:
+                r = await client.post(
+                    url, json={"query": query, "max_results": n}, headers=headers, timeout=10.0
+                )
+                r.raise_for_status()
+
+            results = r.json().get("results", [])[:n]
+            if not results:
+                return f"No results for: {query}"
+
+            lines = [f"Results for: {query}\n"]
+            for i, item in enumerate(results, 1):
+                lines.append(f"{i}. {item.get('title', '')}\n   {item.get('url', '')}")
+                snippet = " ".join((item.get("snippet") or item.get("description") or "").split())
+                if len(snippet) > KEENABLE_SNIPPET_MAX_CHARS:
+                    snippet = snippet[:KEENABLE_SNIPPET_MAX_CHARS].rstrip() + "..."
+                if snippet:
+                    lines.append(f"   {snippet}")
+            return "\n".join(lines)
+        except httpx.HTTPStatusError as e:
+            logger.error("WebSearch error: {}", e)
+            if e.response.status_code == 429:
+                return (
+                    "Error: Keenable search rate limited. Try again later, or set "
+                    "tools.web.search.apiKey (or KEENABLE_API_KEY) for higher limits."
+                )
+            return f"Error: Keenable search failed ({e.response.status_code})"
         except httpx.ProxyError as e:
             logger.error("WebSearch proxy error: {}", e)
             return f"Proxy error: {e}"
