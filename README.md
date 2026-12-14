@@ -123,6 +123,8 @@ New to embodied agents? Follow the [beginner simulation walkthrough](example/beg
 | Piper robot arm | Skill installation, CAN setup, hardware startup, and tool readiness | [Piper quickstart (Chinese)](example/quickstart/piper-quickstart.md) |
 | LIBERO-10 simulation benchmark | Skill/Node installation, π0.5 weights, model API setup, and a 50-episode run (π0.5-only or GPT-6 supervised) | [LIBERO quickstart (Chinese)](example/quickstart/libero-quickstart.md) |
 
+Public Registry benchmark Skills also include RoboTwin 2.0, CALVIN, and [HumanoidDojo](https://paos-resource-platform.dev.x-era.com/v1/skills/humanoiddojo?version=0.1.0) (`humanoiddojo`, whole-body humanoid loco-manipulation with π0.5); see [Benchmark Skills and profiles](docs/benchmarks.md#benchmark-skills).
+
 <a id="documentation"></a>
 ## Documentation
 

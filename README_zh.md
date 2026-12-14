@@ -122,6 +122,8 @@ paos agent
 | Piper 机械臂 | Skill 安装、CAN 配置、真机启动与工具就绪验证 | [Piper 快速启动](example/quickstart/piper-quickstart.md) |
 | LIBERO-10 仿真评测 | Skill/Node 安装、π0.5 权重、模型 API 配置与 50 集测评（π0.5 纯策略 / GPT-6 监督两条路线） | [LIBERO 快速启动](example/quickstart/libero-quickstart.md) |
 
+公开 Registry 还提供 RoboTwin 2.0、CALVIN 与 [HumanoidDojo](https://paos-resource-platform.dev.x-era.com/v1/skills/humanoiddojo?version=0.1.0)（`humanoiddojo`，人形机器人全身移动操作 π0.5 评测）等基准 Skill，详见[评测 Skill 与策略配置](docs/benchmarks.md#benchmark-skills)。
+
 <a id="documentation"></a>
 ## 文档导航
 
