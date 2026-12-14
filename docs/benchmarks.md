@@ -12,6 +12,7 @@ Choose a Skill for the environment and a profile for the policy. Each benchmark 
 | RoboTwin 2.0 | [`robotwin-benchmark` 0.3.1](https://paos-resource-platform.dev.x-era.com/v1/skills/robotwin-benchmark?version=0.3.1) | `g05`, `pi05`, `smolvla`, `act`, `lingbot_va` | Dual-arm manipulation. ACT uses task 38, `put_bottles_dustbin`. 双臂操作，ACT 对应第 38 项瓶子入桶任务。 |
 | LIBERO | [`libero` 0.3.9-ubuntu20.1](https://paos-resource-platform.dev.x-era.com/v1/skills/libero?version=0.3.9-ubuntu20.1) | `act`, `diffusion`, `fastwam`, `g05`, `gpt6`, `gpt6_pi05`, `kai0`, `lingbot_va`, `pi05`, `smolvla`, `vla_jepa` | Choose direct VLM control, VLA execution or VLM-supervised π0.5. 可选择视觉模型直接控制、VLA 执行或视觉模型监督 π0.5。 |
 | CALVIN | [`calvin-benchmark` 0.2.4](https://paos-resource-platform.dev.x-era.com/v1/skills/calvin-benchmark?version=0.2.4) | `vla-mcil-1207`, `vla-pi05-1129` | LH-MTLC reports average sequence length and SR1–SR5. MTLC reports task success rate. 长序列报告平均完成链长及各链长成功率，单任务报告成功率。 |
+| HumanoidDojo | [`humanoiddojo` 0.1.0](https://paos-resource-platform.dev.x-era.com/v1/skills/humanoiddojo?version=0.1.0) | `pi05` | Whole-body humanoid loco-manipulation on Unitree G1 with dual Dex3-1 hands; reports task success rate and stage progress score. 人形机器人全身移动操作（Unitree G1 + 双手 Dex3-1），报告任务成功率与阶段进度分。 |
 | RoboDojo | [`robodojo-bench-pi05` developer package / 开发包](https://github.com/Yuchen-Pen/PhyAgentOS-core/blob/abfa457d2624de5ba63c96faf68fc31a62c65d52/example/robodojo-benchmark/release-usage.md) | `pi05` | Bottle disposal, episode-boundary stops and consecutive episodes with one policy process. 支持瓶子入桶、回合边界停止和同一策略进程连续执行。 |
 
 Install a public Registry Skill with `paos`. 通过 `paos` 安装公开 Registry 中的评测 Skill。
@@ -20,6 +21,7 @@ Install a public Registry Skill with `paos`. 通过 `paos` 安装公开 Registry
 paos skill install robotwin-benchmark --version 0.3.1
 paos skill install libero --version 0.3.9-ubuntu20.1
 paos skill install calvin-benchmark --version 0.2.4
+paos skill install humanoiddojo --version 0.1.0
 ```
 
 Read the installed Skill's instructions for its simulator assets, model weights and GPU settings, then start the selected profile. 安装后按 Skill 说明准备仿真资产、权重和 GPU 配置，再启动所选 profile。
