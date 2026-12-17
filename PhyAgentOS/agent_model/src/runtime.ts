@@ -65,7 +65,7 @@ function createOpenAICompatibleRuntime(config: ModelConfig): ModelRuntime {
 		reasoning: false,
 		input: config.input ?? DEFAULT_MODEL_INPUT,
 		cost: ZERO_COST,
-		contextWindow: 128000,
+		contextWindow: config.contextWindow ?? 128000,
 		maxTokens: config.maxTokens ?? 8192,
 		...(config.temperature === undefined
 			? {}
@@ -99,7 +99,15 @@ function createFakeRuntime(config: ModelConfig): ModelRuntime {
 	const faux = fauxProvider({
 		provider: "fake",
 		api: "fake",
-		models: [{ id: config.model || "fake", name: "Fake model" }],
+		models: [
+			{
+				id: config.model || "fake",
+				name: "Fake model",
+				...(config.contextWindow === undefined
+					? {}
+					: { contextWindow: config.contextWindow }),
+			},
+		],
 	});
 	faux.setResponses((config.fakeResponses ?? []).map(toFauxResponse));
 	const models = createModels();

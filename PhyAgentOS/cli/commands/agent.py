@@ -33,6 +33,21 @@ def agent_chat(
         "--model-input",
         help="Comma-separated model input modalities (text,image); default: detect or text,image",
     ),
+    context_window: int | None = typer.Option(
+        None,
+        "--context-window",
+        help="Model context window in tokens (default: 128000)",
+    ),
+    reserve_tokens: int | None = typer.Option(
+        None,
+        "--reserve-tokens",
+        help="Compact history when context tokens exceed contextWindow - reserveTokens (default: 16384)",
+    ),
+    keep_recent_tokens: int | None = typer.Option(
+        None,
+        "--keep-recent-tokens",
+        help="Recent tokens kept verbatim by compaction (default: 20000)",
+    ),
     fake_response: list[str] | None = typer.Option(
         None,
         "--fake-response",
@@ -104,6 +119,21 @@ def agent_chat(
     selected_provider = provider or settings.model.provider
     selected_model_name = model or settings.model.model
     selected_base_url = base_url or settings.model.base_url
+    selected_context_window = (
+        context_window
+        if context_window is not None
+        else settings.model.context_window
+    )
+    selected_reserve_tokens = (
+        reserve_tokens
+        if reserve_tokens is not None
+        else settings.model.reserve_tokens
+    )
+    selected_keep_recent_tokens = (
+        keep_recent_tokens
+        if keep_recent_tokens is not None
+        else settings.model.keep_recent_tokens
+    )
     try:
         if model_input is not None:
             configured_input = normalize_model_input_modalities(
@@ -129,15 +159,34 @@ def agent_chat(
     except ValueError as error:
         typer.echo(f"Model input error: {error}", err=True)
         raise typer.Exit(1) from error
-    selected_model = ModelConfig(
-        provider=selected_provider,
-        model=selected_model_name,
-        base_url=selected_base_url,
-        api_key_env=selected_key_env,
-        temperature=settings.model.temperature,
-        max_tokens=settings.model.max_tokens,
-        input=resolved_input,
-    )
+    try:
+        if selected_context_window is not None and selected_context_window <= 0:
+            raise ValueError("contextWindow must be positive")
+        if selected_reserve_tokens is not None and selected_reserve_tokens <= 0:
+            raise ValueError("reserveTokens must be positive")
+        if selected_keep_recent_tokens is not None and selected_keep_recent_tokens <= 0:
+            raise ValueError("keepRecentTokens must be positive")
+        if (
+            selected_context_window is not None
+            and selected_reserve_tokens is not None
+            and selected_reserve_tokens >= selected_context_window
+        ):
+            raise ValueError("reserveTokens must be smaller than contextWindow")
+        selected_model = ModelConfig(
+            provider=selected_provider,
+            model=selected_model_name,
+            base_url=selected_base_url,
+            api_key_env=selected_key_env,
+            temperature=settings.model.temperature,
+            max_tokens=settings.model.max_tokens,
+            context_window=selected_context_window,
+            reserve_tokens=selected_reserve_tokens,
+            keep_recent_tokens=selected_keep_recent_tokens,
+            input=resolved_input,
+        )
+    except ValueError as error:
+        typer.echo(f"Model configuration error: {error}", err=True)
+        raise typer.Exit(1) from error
     if selected_model.provider == "fake":
         if not fake_response:
             console.print(

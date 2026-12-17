@@ -95,6 +95,26 @@ test("fake model runtime comes from pi-ai's faux provider", async () => {
 	assert.equal(message.stopReason, "stop");
 });
 
+test("model runtime applies the configured context window", () => {
+	const fake = createModelRuntime({
+		provider: "fake",
+		model: "fake",
+		contextWindow: 4096,
+	});
+	assert.equal(fake.model.contextWindow, 4096);
+	const openai = createModelRuntime({
+		provider: "openai-compatible",
+		model: "test-model",
+		baseUrl: "http://model.test/v1",
+		contextWindow: 1048576,
+	});
+	assert.equal(openai.model.contextWindow, 1048576);
+	assert.equal(
+		createModelRuntime({ provider: "fake", model: "fake" }).model.contextWindow,
+		128000,
+	);
+});
+
 test("openai-compatible provider preserves finish_reason=length with tool calls", async () => {
 	const previous = process.env.PAOS_TEST_MODEL_KEY;
 	process.env.PAOS_TEST_MODEL_KEY = "test-key";

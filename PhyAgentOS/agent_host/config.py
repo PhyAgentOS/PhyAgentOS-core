@@ -40,6 +40,9 @@ class ModelConfig:
     api_key_env: str | None = "DEEPSEEK_API_KEY"
     temperature: float | None = None
     max_tokens: int | None = None
+    context_window: int | None = None
+    reserve_tokens: int | None = None
+    keep_recent_tokens: int | None = None
     input: tuple[str, ...] | None = None
     fake_responses: tuple[dict[str, Any], ...] = field(default_factory=tuple)
 
@@ -55,6 +58,12 @@ class ModelConfig:
             payload["temperature"] = self.temperature
         if self.max_tokens is not None:
             payload["maxTokens"] = self.max_tokens
+        if self.context_window is not None:
+            payload["contextWindow"] = self.context_window
+        if self.reserve_tokens is not None:
+            payload["reserveTokens"] = self.reserve_tokens
+        if self.keep_recent_tokens is not None:
+            payload["keepRecentTokens"] = self.keep_recent_tokens
         if self.input is not None:
             payload["input"] = list(self.input)
         if self.fake_responses:

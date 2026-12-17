@@ -9,17 +9,28 @@ import {
 import type {
 	Api,
 	AssistantMessage as PiAssistantMessage,
+	ImageContent,
 	JsonObject,
 	JsonValue,
 	Message,
 	Model,
+	TextContent,
 	ToolResultMessage,
 	Usage,
 	UserMessage,
 } from "@paos/agent-model";
 import { createModelRuntime, type ModelRuntime } from "@paos/agent-model";
+import {
+	compactHistory,
+	estimateContextTokens,
+	resolveCompactionSettings,
+	shouldCompact,
+	toLlmMessages,
+	type CoreMessage,
+} from "./compaction.ts";
 import type {
 	AssistantMessage,
+	ContentBlock,
 	HistoryMessage,
 	IncomingMessage,
 	ModelConfig,
@@ -93,14 +104,48 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 						systemPrompt: message.system_prompt,
 						messages: message.history.map((entry) =>
 							toAgentMessage(entry, nextRuntime.model),
-						),
+						) as AgentMessage[],
 						model: nextRuntime.model,
 						tools: message.tools.map((tool) => createHostTool(tool)),
 					},
 					streamFn: nextRuntime.streamFn,
 					toolExecution: "sequential",
+					convertToLlm: (messages) => toLlmMessages(messages as CoreMessage[]),
 					transformContext: async (messages) =>
 						injectSystemContext(messages, systemContext),
+					prepareRequest: async (request, signal) => {
+						const settings = resolveCompactionSettings(message.model);
+						const projected = injectSystemContext(
+							request.context.messages,
+							systemContext,
+						);
+						const contextTokens = estimateContextTokens(projected as CoreMessage[]).tokens;
+						if (!shouldCompact(contextTokens, nextRuntime.model.contextWindow, settings)) {
+							return;
+						}
+						const compacted = await compactHistory(
+							request.context.messages as CoreMessage[],
+							nextRuntime,
+							settings,
+							signal,
+						);
+						if (compacted === undefined) return;
+						nextAgent.state.messages = compacted as AgentMessage[];
+						const run = active;
+						if (run) {
+							await safeSend({
+								type: "history_compacted",
+								run_id: run.runId,
+								messages: toWireHistory(compacted),
+							});
+						}
+						return {
+							context: {
+								...request.context,
+								messages: compacted as AgentMessage[],
+							},
+						};
+					},
 					prepareNextTurnWithContext: async (turn) => ({
 						context: {
 							...turn.context,
@@ -201,7 +246,7 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 		currentAgent: Agent,
 	): Promise<void> => {
 		const user = prompt.role === "user" ? toAgentMessage(prompt, currentAgent.state.model) : null;
-		if (!user) throw new Error("prompt must be a user message");
+		if (!user || user.role !== "user") throw new Error("prompt must be a user message");
 		try {
 			await currentAgent.prompt(user);
 			if (active !== run) return;
@@ -355,7 +400,7 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 	};
 }
 
-function toAgentMessage(message: HistoryMessage, model: Model<Api>): Message {
+function toAgentMessage(message: HistoryMessage, model: Model<Api>): CoreMessage {
 	if (message.role === "user") {
 		const user: UserMessage = {
 			role: "user",
@@ -363,6 +408,14 @@ function toAgentMessage(message: HistoryMessage, model: Model<Api>): Message {
 			timestamp: message.timestamp,
 		};
 		return user;
+	}
+	if (message.role === "compactionSummary") {
+		return {
+			role: "compactionSummary",
+			summary: message.summary,
+			tokensBefore: message.tokensBefore,
+			timestamp: message.timestamp,
+		};
 	}
 	if (message.role === "toolResult") {
 		const result: ToolResultMessage = {
@@ -427,10 +480,58 @@ function toWireAssistant(message: PiAssistantMessage): AssistantMessage {
 	};
 }
 
-function lastAssistantMessage(messages: Message[]): PiAssistantMessage | undefined {
+function toWireContent(
+	content: string | Array<TextContent | ImageContent>,
+): ContentBlock[] {
+	const blocks =
+		typeof content === "string"
+			? [{ type: "text" as const, text: content }]
+			: content;
+	return blocks.map((block) =>
+		block.type === "text"
+			? { type: "text", text: block.text }
+			: { type: "image", data: block.data, mimeType: block.mimeType },
+	);
+}
+
+function toWireHistory(messages: CoreMessage[]): HistoryMessage[] {
+	const history: HistoryMessage[] = [];
+	for (const message of messages) {
+		if (message.role === "system") continue;
+		if (message.role === "compactionSummary") {
+			history.push({
+				role: "compactionSummary",
+				summary: message.summary,
+				tokensBefore: message.tokensBefore,
+				timestamp: message.timestamp,
+			});
+		} else if (message.role === "user") {
+			history.push({
+				role: "user",
+				content: toWireContent(message.content),
+				timestamp: message.timestamp,
+			});
+		} else if (message.role === "assistant") {
+			history.push(toWireAssistant(message));
+		} else {
+			history.push({
+				role: "toolResult",
+				toolCallId: message.toolCallId,
+				toolName: message.toolName,
+				content: toWireContent(message.content),
+				isError: message.isError,
+				timestamp: message.timestamp,
+				...(message.details === undefined ? {} : { details: message.details }),
+			});
+		}
+	}
+	return history;
+}
+
+function lastAssistantMessage(messages: CoreMessage[]): PiAssistantMessage | undefined {
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
-		if (message?.role === "assistant") return message;
+		if (message?.role === "assistant") return message as PiAssistantMessage;
 	}
 	return undefined;
 }

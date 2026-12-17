@@ -12,6 +12,7 @@ export * from "./models-store.ts";
 export * from "./providers/faux.ts";
 export * from "./types.ts";
 export * from "./utils/diagnostics.ts";
+export * from "./utils/estimate.ts";
 export * from "./utils/event-stream.ts";
 export * from "./utils/identity.ts";
 export * from "./utils/json-parse.ts";

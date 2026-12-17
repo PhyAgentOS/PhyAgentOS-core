@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { runAgentLoop } from "../vendor/pi-agent-core/src/index.ts";
 import { createAgentCore } from "../src/loop.ts";
+import { estimateContextTokens, type CoreMessage } from "../src/compaction.ts";
 import { createModelRuntime, type ModelRuntime } from "@paos/agent-model";
 import type {
 	FakeResponse,
@@ -454,4 +455,250 @@ test("the directly imported runAgentLoop executes an AgentTool", async () => {
 		),
 		true,
 	);
+});
+
+
+test("compacts older history into a Pi-format summary before a model request", async () => {
+	const harness = createHarness();
+	const oldText = "A".repeat(400);
+	const message = openMessage(
+		[{ text: "summary of old" }, { text: "final answer" }],
+		{
+			history: [
+				user(oldText, 1),
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "short reply" }],
+					stopReason: "stop",
+					timestamp: 2,
+				},
+				user(`recent ${"B".repeat(40)}`, 3),
+			],
+		},
+	);
+	message.model.contextWindow = 100;
+	message.model.reserveTokens = 20;
+	message.model.keepRecentTokens = 17;
+	await harness.send(message);
+	await harness.send(prompt("C".repeat(20), "run-compact"));
+	const settled = await harness.waitFor((event) => event.type === "run_settled");
+	assert.equal(settledStatus(settled), "completed");
+
+	// First request is Pi's structured summarization call; second is the agent turn.
+	assert.equal(harness.requests.length, 2);
+	assert.match(JSON.stringify(harness.requests[0].messages), /AAAA/);
+	assert.match(
+		JSON.stringify(harness.requests[0].messages),
+		/## Goal/,
+	);
+	const requestMessages = harness.requests[1].messages;
+	assert.deepEqual(
+		requestMessages.map((entry) => entry.role),
+		["system", "user", "user", "user"],
+	);
+	const serialized = JSON.stringify(requestMessages);
+	assert.match(serialized, /summary of old/);
+	assert.match(serialized, /The conversation history before this point was compacted/);
+	assert.match(serialized, /<summary>/);
+	assert.equal(serialized.includes(oldText), false);
+	assert.equal(serialized.includes("short reply"), false);
+
+	const compacted = harness.events.find((event) => event.type === "history_compacted");
+	assert.ok(compacted && compacted.type === "history_compacted");
+	assert.deepEqual(
+		compacted.messages.map((entry) => entry.role),
+		["compactionSummary", "user", "user"],
+	);
+	assert.equal(compacted.messages[0]?.role, "compactionSummary");
+	if (compacted.messages[0]?.role === "compactionSummary") {
+		assert.equal(compacted.messages[0].summary, "summary of old");
+		assert.equal(typeof compacted.messages[0].tokensBefore, "number");
+	}
+});
+
+test("compaction keeps tool-call and tool-result pairs and uses split-turn summaries", async () => {
+	const harness = createHarness();
+	const oldText = "A".repeat(400);
+	const message = openMessage(
+		[
+			{ text: "history summary" },
+			{ text: "turn prefix summary" },
+			{ text: "done" },
+		],
+		{
+			history: [
+				user(oldText, 1),
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "ack" }],
+					stopReason: "stop",
+					timestamp: 2,
+				},
+				user("please check", 3),
+				{
+					role: "assistant",
+					content: [
+						{
+							type: "toolCall",
+							id: "call-kept",
+							name: "echo",
+							arguments: {},
+						},
+					],
+					stopReason: "toolUse",
+					timestamp: 4,
+				},
+				{
+					role: "toolResult",
+					toolCallId: "call-kept",
+					toolName: "echo",
+					content: [{ type: "text", text: "T".repeat(50) }],
+					isError: false,
+					timestamp: 5,
+				},
+			],
+		},
+	);
+	message.model.contextWindow = 100;
+	message.model.reserveTokens = 20;
+	message.model.keepRecentTokens = 29;
+	await harness.send(message);
+	await harness.send(prompt("Q".repeat(60), "run-tool-pair"));
+	const settled = await harness.waitFor((event) => event.type === "run_settled");
+	assert.equal(settledStatus(settled), "completed");
+
+	// Split-turn compaction makes a history summary and a turn-prefix summary.
+	assert.equal(harness.requests.length, 3);
+	const requestMessages = harness.requests[2].messages;
+	const roles = requestMessages.map((entry) => entry.role);
+	assert.deepEqual(roles, ["system", "user", "assistant", "toolResult", "user"]);
+	const assistant = requestMessages[2];
+	const toolResult = requestMessages[3];
+	assert.equal(assistant?.role, "assistant");
+	assert.equal(toolResult?.role, "toolResult");
+	if (assistant?.role === "assistant" && toolResult?.role === "toolResult") {
+		const toolCall = assistant.content.find((block) => block.type === "toolCall");
+		assert.ok(toolCall && toolCall.type === "toolCall");
+		assert.equal(toolResult.toolCallId, toolCall.id);
+	}
+	assert.match(
+		JSON.stringify(requestMessages),
+		/history summary[\s\S]*Turn Context \(split turn\)[\s\S]*turn prefix summary/,
+	);
+	const compacted = harness.events.find((event) => event.type === "history_compacted");
+	assert.ok(compacted && compacted.type === "history_compacted");
+	assert.deepEqual(
+		compacted.messages.map((entry) => entry.role),
+		["compactionSummary", "assistant", "toolResult", "user"],
+	);
+});
+
+test("repeated compaction updates the previous summary", async () => {
+	const harness = createHarness();
+	const message = openMessage(
+		[{ text: "updated summary" }, { text: "final answer" }],
+		{
+			history: [
+				{
+					role: "compactionSummary",
+					summary: "prior summary",
+					tokensBefore: 50,
+					timestamp: 1,
+				},
+				user("A".repeat(400), 2),
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "short reply" }],
+					stopReason: "stop",
+					timestamp: 3,
+				},
+				user(`recent ${"B".repeat(40)}`, 4),
+			],
+		},
+	);
+	message.model.contextWindow = 100;
+	message.model.reserveTokens = 20;
+	message.model.keepRecentTokens = 17;
+	await harness.send(message);
+	await harness.send(prompt("C".repeat(20), "run-repeat"));
+	const settled = await harness.waitFor((event) => event.type === "run_settled");
+	assert.equal(settledStatus(settled), "completed");
+
+	assert.equal(harness.requests.length, 2);
+	const summaryPrompt = JSON.stringify(harness.requests[0].messages);
+	assert.equal(
+		summaryPrompt.includes("<previous-summary>\\nprior summary\\n</previous-summary>"),
+		true,
+	);
+	assert.equal(summaryPrompt.includes("Update the existing structured summary"), true);
+	const compacted = harness.events.find((event) => event.type === "history_compacted");
+	assert.ok(compacted && compacted.type === "history_compacted");
+	assert.equal(compacted.messages[0]?.role, "compactionSummary");
+	if (compacted.messages[0]?.role === "compactionSummary") {
+		assert.equal(compacted.messages[0].summary, "updated summary");
+	}
+});
+
+test("compaction fails the run when the summary is incomplete", async () => {
+	const harness = createHarness();
+	const message = openMessage(
+		[{ text: "partial", stopReason: "length" }, { text: "unused" }],
+		{
+			history: [
+				user("A".repeat(400), 1),
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "short reply" }],
+					stopReason: "stop",
+					timestamp: 2,
+				},
+				user(`recent ${"B".repeat(40)}`, 3),
+			],
+		},
+	);
+	message.model.contextWindow = 100;
+	message.model.reserveTokens = 20;
+	message.model.keepRecentTokens = 17;
+	await harness.send(message);
+	await harness.send(prompt("C".repeat(20), "run-fail"));
+	const settled = await harness.waitFor((event) => event.type === "run_settled");
+	assert.equal(settledStatus(settled), "failed");
+	assert.match(
+		(settled as Extract<OutgoingMessage, { type: "run_settled" }>).error ?? "",
+		/Summarization failed: generation hit the token cap/,
+	);
+	assert.equal(harness.events.some((event) => event.type === "history_compacted"), false);
+});
+
+test("estimateContextTokens ignores usage captured before compaction", () => {
+	const messages: CoreMessage[] = [
+		{
+			role: "compactionSummary",
+			summary: "summary",
+			tokensBefore: 1,
+			timestamp: 200,
+		},
+		{
+			role: "assistant",
+			content: [{ type: "text", text: "old reply" }],
+			api: "openai-completions",
+			provider: "paos-openai-compatible",
+			model: "test-model",
+			usage: {
+				input: 90000,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 90000,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 100,
+		},
+		{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 201 },
+	];
+	const estimate = estimateContextTokens(messages);
+	assert.equal(estimate.usageTokens, 0);
+	assert.equal(estimate.lastUsageIndex, null);
+	assert.ok(estimate.tokens < 100);
 });

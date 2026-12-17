@@ -58,6 +58,38 @@ def test_model_config_wire_includes_resolved_input_modalities() -> None:
     assert config.to_wire()["input"] == ["text", "image"]
 
 
+def test_model_config_wire_includes_compaction_settings() -> None:
+    config = ModelConfig(
+        provider="openai-compatible",
+        model="m",
+        base_url="http://model.test/v1",
+        context_window=1048576,
+        reserve_tokens=248576,
+        keep_recent_tokens=20000,
+    )
+    wire = config.to_wire()
+    assert wire["contextWindow"] == 1048576
+    assert wire["reserveTokens"] == 248576
+    assert wire["keepRecentTokens"] == 20000
+
+
+def test_agent_model_config_validates_compaction_settings() -> None:
+    config = AgentModelConfig(
+        contextWindow=1048576, reserveTokens=248576, keepRecentTokens=20000
+    )
+    assert config.context_window == 1048576
+    assert config.reserve_tokens == 248576
+    assert config.keep_recent_tokens == 20000
+    with pytest.raises(ValidationError):
+        AgentModelConfig(contextWindow=0)
+    with pytest.raises(ValidationError):
+        AgentModelConfig(reserveTokens=-1)
+    with pytest.raises(ValidationError):
+        AgentModelConfig(keepRecentTokens=0)
+    with pytest.raises(ValidationError, match="smaller than contextWindow"):
+        AgentModelConfig(contextWindow=100, reserveTokens=100)
+
+
 def test_detect_model_input_modalities_reads_common_upstream_fields(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

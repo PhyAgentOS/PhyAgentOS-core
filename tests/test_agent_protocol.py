@@ -46,6 +46,44 @@ def test_protocol_roundtrip_and_validation() -> None:
         validate_core_message({"type": "run_settled", "run_id": "r", "status": "maybe"})
 
 
+def test_history_compacted_message_validation() -> None:
+    message = {
+        "type": "history_compacted",
+        "run_id": "r",
+        "messages": [user_message("summary", timestamp=1)],
+    }
+    assert validate_core_message(message) == message
+    with pytest.raises(ProtocolError, match="non-empty"):
+        validate_core_message({**message, "messages": []})
+    with pytest.raises(ProtocolError, match="role"):
+        validate_core_message(
+            {
+                **message,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": [{"type": "text", "text": "x"}],
+                        "timestamp": 1,
+                    }
+                ],
+            }
+        )
+
+
+def test_compaction_summary_history_message_validation() -> None:
+    summary = {
+        "role": "compactionSummary",
+        "summary": "## Goal\n- test",
+        "tokensBefore": 800000,
+        "timestamp": 1,
+    }
+    assert validate_history_message(summary) == summary
+    with pytest.raises(ProtocolError, match="summary"):
+        validate_history_message({**summary, "summary": ""})
+    with pytest.raises(ProtocolError, match="tokensBefore"):
+        validate_history_message({**summary, "tokensBefore": "many"})
+
+
 def test_history_message_validation_covers_tool_results() -> None:
     message = tool_result_message(
         tool_call_id="call-1",

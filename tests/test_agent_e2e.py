@@ -350,3 +350,67 @@ async def test_unknown_query_outcome_reaches_the_host_as_a_structured_error(
     assert tool_result["details"]["error"] == "query_not_successful"
     assert tool_result["details"]["outcome"] == "unknown"
     assert "Do not treat HTTP success" in tool_result["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_real_core_compacts_old_history_and_persists_summary(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path / "history")
+    conversation = store.create("compact-e2e")
+    old_text = "A" * 2000
+    conversation.append(
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": old_text}],
+            "timestamp": 1,
+        }
+    )
+    conversation.append(
+        {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "old reply"}],
+            "stopReason": "stop",
+            "timestamp": 2,
+        }
+    )
+    conversation.append(
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "recent note"}],
+            "timestamp": 3,
+        }
+    )
+    store.save(conversation)
+    model = ModelConfig(
+        provider="fake",
+        model="fake",
+        context_window=1000,
+        reserve_tokens=500,
+        keep_recent_tokens=2,
+        fake_responses=({"text": "summary text"}, {"text": "final answer"}),
+    )
+    host = await AgentHost.create(
+        store=store,
+        conversation_id="compact-e2e",
+        model=model,
+        transport_factory=_factory,
+    )
+    try:
+        result = await host.submit("next")
+    finally:
+        await host.close()
+
+    assert result.ok, result.error
+    assert result.text == "final answer"
+    saved = store.load("compact-e2e")
+    assert [message["role"] for message in saved.messages] == [
+        "compactionSummary",
+        "user",
+        "user",
+        "assistant",
+    ]
+    assert saved.messages[0]["summary"] == "summary text"
+    assert isinstance(saved.messages[0]["tokensBefore"], (int, float))
+    assert old_text not in json.dumps(saved.messages)
+    assert saved.messages[1]["content"][0]["text"] == "recent note"
+    assert saved.messages[2]["content"][0]["text"] == "next"
+    assert saved.messages[-1]["content"][0]["text"] == "final answer"

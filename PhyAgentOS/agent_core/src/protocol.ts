@@ -56,7 +56,18 @@ export interface HistoryToolResultMessage {
 	details?: unknown;
 }
 
-export type HistoryMessage = UserMessage | AssistantMessage | HistoryToolResultMessage;
+export interface CompactionSummaryHistoryMessage {
+	role: "compactionSummary";
+	summary: string;
+	tokensBefore: number;
+	timestamp: number;
+}
+
+export type HistoryMessage =
+	| UserMessage
+	| AssistantMessage
+	| HistoryToolResultMessage
+	| CompactionSummaryHistoryMessage;
 
 export interface ToolDeclaration {
 	name: string;
@@ -154,6 +165,13 @@ export interface RunSettledWireMessage {
 	error?: string;
 }
 
+/** Replacement history after older messages were summarized and compacted. */
+export interface HistoryCompactedWireMessage {
+	type: "history_compacted";
+	run_id: string;
+	messages: HistoryMessage[];
+}
+
 export interface ErrorWireMessage {
 	type: "error";
 	message: string;
@@ -167,6 +185,7 @@ export type OutgoingMessage =
 	| MessageWireMessage
 	| ToolCallWireMessage
 	| RunSettledWireMessage
+	| HistoryCompactedWireMessage
 	| ErrorWireMessage;
 
 export class ProtocolError extends Error {}
@@ -304,11 +323,30 @@ function validateToolResult(value: Record<string, unknown>): ToolResultWireMessa
 export function validateHistoryMessage(value: unknown): HistoryMessage {
 	if (!isRecord(value)) throw new ProtocolError("history message must be an object");
 	const role = value.role;
-	if (role !== "user" && role !== "assistant" && role !== "toolResult") {
+	if (
+		role !== "user" &&
+		role !== "assistant" &&
+		role !== "toolResult" &&
+		role !== "compactionSummary"
+	) {
 		throw new ProtocolError(`unsupported history message role: ${String(role)}`);
 	}
 	if (typeof value.timestamp !== "number") {
 		throw new ProtocolError("history message timestamp must be a number");
+	}
+	if (role === "compactionSummary") {
+		if (typeof value.summary !== "string" || !value.summary) {
+			throw new ProtocolError("compactionSummary.summary must be a non-empty string");
+		}
+		if (typeof value.tokensBefore !== "number") {
+			throw new ProtocolError("compactionSummary.tokensBefore must be a number");
+		}
+		return {
+			role,
+			summary: value.summary,
+			tokensBefore: value.tokensBefore,
+			timestamp: value.timestamp,
+		};
 	}
 	if (!Array.isArray(value.content)) {
 		throw new ProtocolError("history message content must be an array");

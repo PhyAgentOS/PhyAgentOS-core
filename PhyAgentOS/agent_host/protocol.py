@@ -15,6 +15,7 @@ CORE_MESSAGE_TYPES = {
     "message",
     "tool_call",
     "run_settled",
+    "history_compacted",
     "error",
 }
 RUN_STATUSES = {"completed", "failed", "aborted"}
@@ -82,6 +83,14 @@ def validate_core_message(message: dict[str, Any]) -> dict[str, Any]:
         if message.get("error") is not None and not isinstance(message["error"], str):
             raise ProtocolError("run_settled.error must be a string or null")
         return message
+    if message_type == "history_compacted":
+        _required_str(message, "run_id")
+        messages = message.get("messages")
+        if not isinstance(messages, list) or not messages:
+            raise ProtocolError("history_compacted.messages must be a non-empty list")
+        for entry in messages:
+            validate_history_message(entry)
+        return message
     _required_str(message, "message")
     return message
 
@@ -95,12 +104,18 @@ def validate_history_message(
     if not isinstance(message, dict):
         raise ProtocolError("history message must be a JSON object")
     role = message.get("role")
-    allowed = roles or {"user", "assistant", "toolResult"}
+    allowed = roles or {"user", "assistant", "toolResult", "compactionSummary"}
     if not isinstance(role, str) or role not in allowed:
         raise ProtocolError(f"history message role must be one of {sorted(allowed)}")
     timestamp = message.get("timestamp")
     if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
         raise ProtocolError("history message timestamp must be a number")
+    if role == "compactionSummary":
+        _required_str(message, "summary")
+        tokens_before = message.get("tokensBefore")
+        if isinstance(tokens_before, bool) or not isinstance(tokens_before, (int, float)):
+            raise ProtocolError("compactionSummary.tokensBefore must be a number")
+        return message
     content = message.get("content")
     if not isinstance(content, list):
         raise ProtocolError("history message content must be a list")

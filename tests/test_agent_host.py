@@ -740,3 +740,74 @@ async def test_runtime_binding_change_blocks_the_query(tmp_path: Path) -> None:
     assert results[0]["details"]["error"] == "runtime_binding_changed"
     assert "start a new conversation" in results[0]["content"][0]["text"]
     await host.close()
+
+
+async def test_history_compacted_message_replaces_saved_history(tmp_path: Path) -> None:
+    async def on_send(transport: FakeTransport, message: dict[str, Any]) -> None:
+        if message["type"] == "open":
+            await transport.emit(
+                {"type": "opened", "conversation_id": message["conversation_id"]}
+            )
+        elif message["type"] == "prompt":
+            await transport.emit(
+                {
+                    "type": "history_compacted",
+                    "run_id": message["run_id"],
+                    "messages": [
+                        {
+                            "role": "compactionSummary",
+                            "summary": "summary",
+                            "tokensBefore": 120,
+                            "timestamp": 20,
+                        },
+                        {**assistant("kept reply"), "timestamp": 21},
+                        message["message"],
+                    ],
+                }
+            )
+            await transport.emit(
+                {
+                    "type": "message",
+                    "run_id": message["run_id"],
+                    "message": assistant("done"),
+                }
+            )
+            await transport.emit(
+                {
+                    "type": "run_settled",
+                    "run_id": message["run_id"],
+                    "status": "completed",
+                }
+            )
+
+    async def factory() -> CoreTransport:
+        transport = FakeTransport(on_send)
+        await transport.emit({"type": "ready", "protocol_version": PROTOCOL_VERSION})
+        return transport
+
+    store = ConversationStore(tmp_path)
+    conversation = store.create("conv-compact")
+    conversation.append(user_message("old", timestamp=1))
+    conversation.append(assistant("old reply"))
+    store.save(conversation)
+
+    host = AgentHost(
+        store.load("conv-compact"),
+        store=store,
+        model=ModelConfig(provider="fake", model="fake"),
+        transport_factory=factory,
+    )
+    result = await host.submit("new")
+    assert result.ok
+    assert result.text == "done"
+    saved = store.load("conv-compact")
+    assert [message["role"] for message in saved.messages] == [
+        "compactionSummary",
+        "assistant",
+        "user",
+        "assistant",
+    ]
+    assert saved.messages[0]["summary"] == "summary"
+    assert saved.messages[2]["content"][0]["text"] == "new"
+    assert saved.messages[3]["content"][0]["text"] == "done"
+    await host.close()

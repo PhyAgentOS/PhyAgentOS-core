@@ -115,7 +115,9 @@ test("decodes image content blocks in history and tool results", () => {
 	);
 	assert.equal(decodedOpen.type, "open");
 	if (decodedOpen.type === "open") {
-		assert.deepEqual(decodedOpen.history[0].content[1], image);
+		const first = decodedOpen.history[0];
+		assert.equal(first?.role, "user");
+		if (first?.role === "user") assert.deepEqual(first.content[1], image);
 		assert.deepEqual(decodedOpen.model.input, ["text", "image"]);
 	}
 

@@ -18,6 +18,9 @@ export interface ModelConfig {
 	apiKeyEnv?: string;
 	temperature?: number;
 	maxTokens?: number;
+	contextWindow?: number;
+	reserveTokens?: number;
+	keepRecentTokens?: number;
 	input?: Array<"text" | "image">;
 	fakeResponses?: FakeResponse[];
 }

@@ -272,6 +272,11 @@ class AgentHost:
                         last_assistant_text = _assistant_text(assistant)
                     continue
 
+                if message_type == "history_compacted":
+                    self.conversation.messages = incoming["messages"]
+                    self.store.save(self.conversation)
+                    continue
+
                 if message_type == "tool_call":
                     await self._execute_tool_call(incoming)
                     continue

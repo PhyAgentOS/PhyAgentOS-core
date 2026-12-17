@@ -39,6 +39,9 @@ class AgentModelConfig(Base):
     api_key_env: str | None = "DEEPSEEK_API_KEY"
     temperature: float | None = None
     max_tokens: int | None = None
+    context_window: int | None = None
+    reserve_tokens: int | None = None
+    keep_recent_tokens: int | None = None
     input: list[str] | None = None
 
     @field_validator("provider", "model", "base_url")
@@ -48,6 +51,25 @@ class AgentModelConfig(Base):
         if not normalized:
             raise ValueError("agent model fields must be non-empty")
         return normalized
+
+    @field_validator("context_window", "reserve_tokens", "keep_recent_tokens")
+    @classmethod
+    def validate_positive_context_limit(cls, value: int | None) -> int | None:
+        if value is not None and value <= 0:
+            raise ValueError("agentHost.model context limits must be positive")
+        return value
+
+    @model_validator(mode="after")
+    def validate_reserve_tokens(self) -> "AgentModelConfig":
+        if (
+            self.context_window is not None
+            and self.reserve_tokens is not None
+            and self.reserve_tokens >= self.context_window
+        ):
+            raise ValueError(
+                "agentHost.model.reserveTokens must be smaller than contextWindow"
+            )
+        return self
 
     @field_validator("input")
     @classmethod
