@@ -39,6 +39,7 @@ class AgentModelConfig(Base):
     api_key_env: str | None = "DEEPSEEK_API_KEY"
     temperature: float | None = None
     max_tokens: int | None = None
+    input: list[str] | None = None
 
     @field_validator("provider", "model", "base_url")
     @classmethod
@@ -46,6 +47,22 @@ class AgentModelConfig(Base):
         normalized = value.strip()
         if not normalized:
             raise ValueError("agent model fields must be non-empty")
+        return normalized
+
+    @field_validator("input")
+    @classmethod
+    def validate_input_modalities(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        normalized: list[str] = []
+        for item in value:
+            token = item.strip().lower() if isinstance(item, str) else ""
+            if token not in {"text", "image"}:
+                raise ValueError("agentHost.model.input supports only 'text' and 'image'")
+            if token not in normalized:
+                normalized.append(token)
+        if not normalized:
+            raise ValueError("agentHost.model.input must not be empty")
         return normalized
 
 

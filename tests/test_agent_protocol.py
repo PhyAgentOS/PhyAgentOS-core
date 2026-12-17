@@ -61,6 +61,61 @@ def test_history_message_validation_covers_tool_results() -> None:
         validate_history_message({**message, "toolCallId": ""})
 
 
+def test_history_message_validation_accepts_image_blocks() -> None:
+    image = {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"}
+    message = tool_result_message(
+        tool_call_id="call-image",
+        tool_name="image",
+        content=[{"type": "text", "text": "loaded"}, image],
+        is_error=False,
+        timestamp=2,
+    )
+    assert validate_history_message(message) == message
+    user = {
+        "role": "user",
+        "content": [{"type": "text", "text": "look"}, image],
+        "timestamp": 3,
+    }
+    assert validate_history_message(user) == user
+
+    with pytest.raises(ProtocolError, match="mimeType"):
+        validate_history_message(
+            {
+                **message,
+                "content": [{"type": "image", "data": "aGVsbG8="}],
+            }
+        )
+    with pytest.raises(ProtocolError, match="data"):
+        validate_history_message(
+            {
+                **message,
+                "content": [{"type": "image", "mimeType": "image/png"}],
+            }
+        )
+    with pytest.raises(ProtocolError, match="text and image"):
+        validate_history_message({**message, "content": [{"type": "audio", "data": "x"}]})
+
+
+def test_conversation_store_round_trips_image_blocks(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    conversation = store.create("conv-image")
+    image = {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"}
+    conversation.append(user_message("look", timestamp=1))
+    conversation.append(
+        tool_result_message(
+            tool_call_id="call-image",
+            tool_name="image",
+            content=[{"type": "text", "text": "loaded"}, image],
+            is_error=False,
+            timestamp=2,
+        )
+    )
+    store.save(conversation)
+
+    restored = store.load("conv-image")
+    assert restored.messages[1]["content"][1] == image
+
+
 def test_conversation_store_round_trips_and_rejects_bad_ids(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
     conversation = store.create("conv-1")

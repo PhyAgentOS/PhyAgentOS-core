@@ -210,6 +210,7 @@ def configure_model(current: AgentModelConfig) -> AgentModelConfig:
         api_key_env=key_env,
         temperature=current.temperature,
         max_tokens=current.max_tokens,
+        input=current.input,
     )
     agent_config = config.pop("agent_host", {})
     agent_config = config.get("agentHost", agent_config)

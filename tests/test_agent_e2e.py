@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import shutil
 import sys
@@ -150,6 +151,57 @@ async def test_real_core_restart_reopens_host_history(tmp_path: Path) -> None:
         "assistant",
     ]
     assert saved.messages[-2]["content"][0]["text"] == "two"
+
+
+@pytest.mark.asyncio
+async def test_real_core_accepts_image_tool_result_and_persists_it(tmp_path: Path) -> None:
+    image_path = tmp_path / "frame.png"
+    payload = b"\x89PNG\r\n\x1a\nframe"
+    image_path.write_bytes(payload)
+    store = ConversationStore(tmp_path / "history")
+    model = ModelConfig(
+        provider="fake",
+        model="fake",
+        fake_responses=(
+            {
+                "toolCalls": [
+                    {
+                        "id": "call-image",
+                        "name": "image",
+                        "arguments": {
+                            "mode": "vision",
+                            "image_path": str(image_path),
+                            "text": "what is in the frame?",
+                        },
+                    }
+                ]
+            },
+            {"text": "I see the frame."},
+        ),
+    )
+    host = await AgentHost.create(
+        store=store,
+        conversation_id="image-e2e",
+        model=model,
+        transport_factory=_factory,
+    )
+    try:
+        result = await host.submit("look at the frame")
+    finally:
+        await host.close()
+
+    assert result.ok, result.error
+    assert result.text == "I see the frame."
+    saved = store.load("image-e2e")
+    tool_result = next(
+        message for message in saved.messages if message["role"] == "toolResult"
+    )
+    assert tool_result["toolName"] == "image"
+    assert tool_result["isError"] is False
+    image_block = tool_result["content"][1]
+    assert image_block["type"] == "image"
+    assert image_block["mimeType"] == "image/png"
+    assert base64.b64decode(image_block["data"]) == payload
 
 
 @pytest.mark.asyncio

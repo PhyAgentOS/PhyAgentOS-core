@@ -1,0 +1,144 @@
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+
+from PhyAgentOS.agent_host import config as host_config
+from PhyAgentOS.agent_host.config import (
+    DEFAULT_MODEL_INPUT_MODALITIES,
+    ModelConfig,
+    detect_model_input_modalities,
+    normalize_model_input_modalities,
+    resolve_model_input_modalities,
+)
+from PhyAgentOS.config.schema import AgentModelConfig
+
+
+class FakeResponse:
+    def __init__(self, payload: Any) -> None:
+        self.payload = payload
+
+    def read(self) -> bytes:
+        return json.dumps(self.payload).encode("utf-8")
+
+    def __enter__(self) -> "FakeResponse":
+        return self
+
+    def __exit__(self, *args: Any) -> bool:
+        return False
+
+
+def test_normalize_model_input_modalities() -> None:
+    assert normalize_model_input_modalities(None) is None
+    assert normalize_model_input_modalities(["image", "text", "image"]) == (
+        "image",
+        "text",
+    )
+    assert normalize_model_input_modalities(["text"]) == ("text",)
+    with pytest.raises(ValueError, match="unsupported"):
+        normalize_model_input_modalities(["audio"])
+    with pytest.raises(ValueError, match="non-empty|must not be empty"):
+        normalize_model_input_modalities([])
+
+
+def test_model_config_wire_includes_resolved_input_modalities() -> None:
+    config = ModelConfig(
+        provider="openai-compatible",
+        model="m",
+        base_url="http://model.test/v1",
+        input=("text", "image"),
+    )
+    assert config.to_wire()["input"] == ["text", "image"]
+
+
+def test_detect_model_input_modalities_reads_common_upstream_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        host_config.urllib.request,
+        "urlopen",
+        lambda *_args, **_kwargs: FakeResponse(
+            {
+                "data": [
+                    {
+                        "id": "vision-model",
+                        "architecture": {"input_modalities": ["text", "image"]},
+                    }
+                ]
+            }
+        ),
+    )
+    assert detect_model_input_modalities(
+        base_url="http://model.test/v1", model="vision-model"
+    ) == ("text", "image")
+
+    monkeypatch.setattr(
+        host_config.urllib.request,
+        "urlopen",
+        lambda *_args, **_kwargs: FakeResponse(
+            {"data": [{"id": "text-model", "modalities": ["text"]}]}
+        ),
+    )
+    assert detect_model_input_modalities(
+        base_url="http://model.test/v1", model="text-model"
+    ) == ("text",)
+
+    monkeypatch.setattr(
+        host_config.urllib.request,
+        "urlopen",
+        lambda *_args, **_kwargs: FakeResponse(
+            {
+                "data": [
+                    {
+                        "id": "plain-model",
+                        "supported_endpoint_types": ["openai"],
+                    }
+                ]
+            }
+        ),
+    )
+    assert (
+        detect_model_input_modalities(
+            base_url="http://model.test/v1", model="plain-model"
+        )
+        is None
+    )
+
+
+def test_resolve_model_input_modalities_prefers_config_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_probe(**_kwargs: Any) -> None:
+        raise AssertionError("explicit configuration must not query upstream")
+
+    monkeypatch.setattr(host_config, "detect_model_input_modalities", fail_probe)
+    assert resolve_model_input_modalities(
+        ["text"], base_url="http://model.test/v1", model="m"
+    ) == ("text",)
+
+    monkeypatch.setattr(
+        host_config,
+        "detect_model_input_modalities",
+        lambda **_kwargs: None,
+    )
+    assert (
+        resolve_model_input_modalities(
+            None, base_url="http://model.test/v1", model="m"
+        )
+        == DEFAULT_MODEL_INPUT_MODALITIES
+    )
+
+
+def test_agent_model_config_validates_input_modalities() -> None:
+    assert AgentModelConfig(input=["text", "image"]).input == ["text", "image"]
+    with pytest.raises(ValidationError):
+        AgentModelConfig(input=["audio"])
+    with pytest.raises(ValidationError):
+        AgentModelConfig(input=[])

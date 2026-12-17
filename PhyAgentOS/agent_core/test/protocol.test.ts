@@ -97,3 +97,70 @@ test("encodes one newline-delimited outgoing message", () => {
 		status: "completed",
 	});
 });
+
+test("decodes image content blocks in history and tool results", () => {
+	const image = { type: "image", data: "aGVsbG8=", mimeType: "image/png" };
+	const decodedOpen = decodeIncomingMessage(
+		JSON.stringify({
+			...open,
+			history: [
+				{
+					role: "user",
+					content: [{ type: "text", text: "look" }, image],
+					timestamp: 1,
+				},
+			],
+			model: { provider: "fake", model: "fake", input: ["text", "image"] },
+		}),
+	);
+	assert.equal(decodedOpen.type, "open");
+	if (decodedOpen.type === "open") {
+		assert.deepEqual(decodedOpen.history[0].content[1], image);
+		assert.deepEqual(decodedOpen.model.input, ["text", "image"]);
+	}
+
+	const decodedResult = decodeIncomingMessage(
+		JSON.stringify({
+			type: "tool_result",
+			run_id: "run-1",
+			tool_call_id: "call-1",
+			tool_name: "image",
+			content: [{ type: "text", text: "loaded" }, image],
+			is_error: false,
+		}),
+	);
+	assert.equal(decodedResult.type, "tool_result");
+	if (decodedResult.type === "tool_result") {
+		assert.deepEqual(decodedResult.content[1], image);
+	}
+});
+
+test("rejects malformed image content blocks", () => {
+	const baseResult = {
+		type: "tool_result",
+		run_id: "run-1",
+		tool_call_id: "call-1",
+		tool_name: "image",
+		is_error: false,
+	};
+	assert.throws(
+		() =>
+			decodeIncomingMessage(
+				JSON.stringify({
+					...baseResult,
+					content: [{ type: "image", data: "aGVsbG8=" }],
+				}),
+			),
+		/mimeType/,
+	);
+	assert.throws(
+		() =>
+			decodeIncomingMessage(
+				JSON.stringify({
+					...baseResult,
+					content: [{ type: "image", mimeType: "image/png" }],
+				}),
+			),
+		/data/,
+	);
+});

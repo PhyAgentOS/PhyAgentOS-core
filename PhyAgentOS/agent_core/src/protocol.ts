@@ -11,6 +11,14 @@ export interface TextBlock {
 	text: string;
 }
 
+export interface ImageBlock {
+	type: "image";
+	data: string;
+	mimeType: string;
+}
+
+export type ContentBlock = TextBlock | ImageBlock;
+
 export interface ToolCallBlock {
 	type: "toolCall";
 	id: string;
@@ -22,7 +30,7 @@ export type AssistantContent = TextBlock | ToolCallBlock;
 
 export interface UserMessage {
 	role: "user";
-	content: TextBlock[];
+	content: ContentBlock[];
 	timestamp: number;
 }
 
@@ -42,7 +50,7 @@ export interface HistoryToolResultMessage {
 	role: "toolResult";
 	toolCallId: string;
 	toolName: string;
-	content: TextBlock[];
+	content: ContentBlock[];
 	isError: boolean;
 	timestamp: number;
 	details?: unknown;
@@ -87,7 +95,7 @@ export interface ToolResultWireMessage {
 	run_id: string;
 	tool_call_id: string;
 	tool_name: string;
-	content: TextBlock[];
+	content: ContentBlock[];
 	is_error: boolean;
 	details?: unknown;
 }
@@ -287,7 +295,7 @@ function validateToolResult(value: Record<string, unknown>): ToolResultWireMessa
 		run_id: requiredString(value, "run_id"),
 		tool_call_id: requiredString(value, "tool_call_id"),
 		tool_name: requiredString(value, "tool_name"),
-		content: value.content.map((block) => validateTextBlock(block)),
+		content: value.content.map((block) => validateContentBlock(block)),
 		is_error: value.is_error,
 		details: value.details,
 	};
@@ -308,7 +316,7 @@ export function validateHistoryMessage(value: unknown): HistoryMessage {
 	if (role === "user") {
 		return {
 			role,
-			content: value.content.map((block) => validateTextBlock(block)),
+			content: value.content.map((block) => validateContentBlock(block)),
 			timestamp: value.timestamp,
 		};
 	}
@@ -328,7 +336,7 @@ export function validateHistoryMessage(value: unknown): HistoryMessage {
 		role,
 		toolCallId: requiredString(value, "toolCallId"),
 		toolName: requiredString(value, "toolName"),
-		content: value.content.map((block) => validateTextBlock(block)),
+		content: value.content.map((block) => validateContentBlock(block)),
 		isError: typeof value.isError === "boolean" ? value.isError : fail("toolResult.isError must be a boolean"),
 		timestamp: value.timestamp,
 		details: value.details,
@@ -370,9 +378,26 @@ function validateAssistantBlock(value: unknown): AssistantContent {
 
 function validateTextBlock(value: unknown): TextBlock {
 	if (!isRecord(value) || value.type !== "text") {
-		throw new ProtocolError("message content supports text blocks only");
+		throw new ProtocolError("text content block must have type 'text'");
 	}
 	return { type: "text", text: requiredString(value, "text") };
+}
+
+function validateContentBlock(value: unknown): ContentBlock {
+	if (!isRecord(value) || typeof value.type !== "string") {
+		throw new ProtocolError("message content block must be an object with a type");
+	}
+	if (value.type === "text") {
+		return validateTextBlock(value);
+	}
+	if (value.type === "image") {
+		return {
+			type: "image",
+			data: requiredString(value, "data"),
+			mimeType: requiredString(value, "mimeType"),
+		};
+	}
+	throw new ProtocolError("message content supports text and image blocks only");
 }
 
 function requiredString(value: Record<string, unknown>, field: string): string {

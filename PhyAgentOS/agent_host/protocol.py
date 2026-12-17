@@ -106,7 +106,7 @@ def validate_history_message(
         raise ProtocolError("history message content must be a list")
 
     if role == "user":
-        _validate_text_blocks(content)
+        _validate_content_blocks(content)
     elif role == "assistant":
         for block in content:
             if not isinstance(block, dict):
@@ -126,7 +126,7 @@ def validate_history_message(
         _required_str(message, "toolName")
         if not isinstance(message.get("isError"), bool):
             raise ProtocolError("toolResult.isError must be a boolean")
-        _validate_text_blocks(content)
+        _validate_content_blocks(content)
     return message
 
 
@@ -250,8 +250,12 @@ def _required_str(message: dict[str, Any], field: str) -> str:
     return value
 
 
-def _validate_text_blocks(content: list[Any]) -> None:
+def _validate_content_blocks(content: list[Any]) -> None:
     for block in content:
-        if not isinstance(block, dict) or block.get("type") != "text":
-            raise ProtocolError("message content supports text blocks only")
-        _required_str(block, "text")
+        if not isinstance(block, dict) or block.get("type") not in {"text", "image"}:
+            raise ProtocolError("message content supports text and image blocks only")
+        if block["type"] == "text":
+            _required_str(block, "text")
+        else:
+            _required_str(block, "data")
+            _required_str(block, "mimeType")

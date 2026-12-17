@@ -26,6 +26,7 @@ import {
 import type { FakeResponse, ModelConfig } from "./config.ts";
 
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+const DEFAULT_MODEL_INPUT: Array<"text" | "image"> = ["text", "image"];
 
 export type ModelStreamFn = (
 	model: Model<Api>,
@@ -62,7 +63,7 @@ function createOpenAICompatibleRuntime(config: ModelConfig): ModelRuntime {
 		provider: providerId,
 		baseUrl,
 		reasoning: false,
-		input: ["text"],
+		input: config.input ?? DEFAULT_MODEL_INPUT,
 		cost: ZERO_COST,
 		contextWindow: 128000,
 		maxTokens: config.maxTokens ?? 8192,

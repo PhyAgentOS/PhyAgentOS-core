@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import typer
@@ -27,6 +28,11 @@ def agent_chat(
     api_key_env: str | None = typer.Option(
         None, "--api-key-env", help="Environment variable holding the model API key"
     ),
+    model_input: str | None = typer.Option(
+        None,
+        "--model-input",
+        help="Comma-separated model input modalities (text,image); default: detect or text,image",
+    ),
     fake_response: list[str] | None = typer.Option(
         None,
         "--fake-response",
@@ -45,6 +51,10 @@ def agent_chat(
         ConversationStore,
         ModelConfig,
         load_skill_agent_tools,
+    )
+    from PhyAgentOS.agent_host.config import (
+        normalize_model_input_modalities,
+        resolve_model_input_modalities,
     )
     from PhyAgentOS.agent_host.worker import WorkerStartError
     from PhyAgentOS.cli.commands.agent_setup import (
@@ -91,13 +101,42 @@ def agent_chat(
     except (OSError, ValueError) as error:
         typer.echo(f"Model setup error: {error}", err=True)
         raise typer.Exit(1) from error
+    selected_provider = provider or settings.model.provider
+    selected_model_name = model or settings.model.model
+    selected_base_url = base_url or settings.model.base_url
+    try:
+        if model_input is not None:
+            configured_input = normalize_model_input_modalities(
+                [part.strip() for part in model_input.split(",") if part.strip()]
+            )
+        elif settings.model.input is not None:
+            configured_input = normalize_model_input_modalities(settings.model.input)
+        else:
+            configured_input = None
+        resolved_input = configured_input
+        if resolved_input is None and selected_provider == "openai-compatible":
+            api_key = None
+            if selected_key_env:
+                api_key = (credential or {}).get(selected_key_env) or os.environ.get(
+                    selected_key_env
+                )
+            resolved_input = resolve_model_input_modalities(
+                None,
+                base_url=selected_base_url,
+                model=selected_model_name,
+                api_key=api_key,
+            )
+    except ValueError as error:
+        typer.echo(f"Model input error: {error}", err=True)
+        raise typer.Exit(1) from error
     selected_model = ModelConfig(
-        provider=provider or settings.model.provider,
-        model=model or settings.model.model,
-        base_url=base_url or settings.model.base_url,
+        provider=selected_provider,
+        model=selected_model_name,
+        base_url=selected_base_url,
         api_key_env=selected_key_env,
         temperature=settings.model.temperature,
         max_tokens=settings.model.max_tokens,
+        input=resolved_input,
     )
     if selected_model.provider == "fake":
         if not fake_response:

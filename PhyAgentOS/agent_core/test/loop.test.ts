@@ -194,6 +194,50 @@ test("runs a tool call through the imported AgentTool bridge", async () => {
 	);
 });
 
+test("passes image tool results through to the model context", async () => {
+	const harness = createHarness();
+	await harness.send(
+		openMessage(
+			[
+				{
+					toolCalls: [{ id: "call-image", name: "image", arguments: { image_path: "/tmp/a.png" } }],
+				},
+				{ text: "I can see the frame" },
+			],
+			{
+				tools: [
+					{
+						name: "image",
+						description: "inspect a local image",
+						parameters: { type: "object", properties: {} },
+					},
+				],
+			},
+		),
+	);
+	await harness.send(prompt("look at the image", "run-image"));
+	const toolCallEvent = await harness.waitFor((event) => event.type === "tool_call");
+	const call = toolCallEvent as Extract<OutgoingMessage, { type: "tool_call" }>;
+	const image = { type: "image" as const, data: "aGVsbG8=", mimeType: "image/png" };
+	await harness.send({
+		type: "tool_result",
+		run_id: call.run_id,
+		tool_call_id: call.tool_call_id,
+		tool_name: call.name,
+		content: [{ type: "text", text: "loaded image" }, image],
+		is_error: false,
+	});
+	const settled = await harness.waitFor((event) => event.type === "run_settled");
+	assert.equal(settledStatus(settled), "completed");
+	const last = harness.requests[1].messages.at(-1);
+	assert.equal(last?.role, "toolResult");
+	assert.deepEqual(
+		(last as Extract<TranscriptContext["messages"][number], { role: "toolResult" }>)
+			.content,
+		[{ type: "text", text: "loaded image" }, image],
+	);
+});
+
 test("passes an error tool result back into the imported loop", async () => {
 	const harness = createHarness();
 	await harness.send(

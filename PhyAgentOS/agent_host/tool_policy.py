@@ -12,6 +12,11 @@ from PhyAgentOS.agent_host.forge_context import (
     build_forge_skill_context,
     installed_skills_from_catalog,
 )
+from PhyAgentOS.agent_host.image_tool import (
+    IMAGE_TOOL_NAME,
+    execute_image_tool,
+    image_tool_declaration,
+)
 from PhyAgentOS.agent_host.protocol import text_content
 from PhyAgentOS.agent_host.skill_tools import SkillToolset
 from PhyAgentOS.forge.agent_operations import build_forge_agent_operations
@@ -174,7 +179,7 @@ class ToolPolicy:
     @property
     def declarations(self) -> list[dict[str, Any]]:
         """All model declarations, refreshed from the Host-owned providers."""
-        declarations: list[dict[str, Any]] = []
+        declarations: list[dict[str, Any]] = [image_tool_declaration()]
         if self._skill_toolset is not None:
             declarations.extend(self._skill_toolset.declarations)
         seen = {declaration["name"] for declaration in declarations}
@@ -254,6 +259,8 @@ class ToolPolicy:
         )
 
     def has_tool(self, name: str) -> bool:
+        if name == IMAGE_TOOL_NAME:
+            return True
         if self._skill_toolset is not None and self._skill_toolset.has(name):
             return True
         if self._forge_operations is not None and self._forge_operations.has_tool(name):
@@ -501,6 +508,9 @@ class ToolPolicy:
                     "approval_fields": approval_fields,
                 },
             )
+        if name == IMAGE_TOOL_NAME:
+            return execute_image_tool(arguments)
+
         if self._skill_toolset is not None and self._skill_toolset.has(name):
             return await self._execute_skill_tool(
                 name, arguments, caller_id=caller_id

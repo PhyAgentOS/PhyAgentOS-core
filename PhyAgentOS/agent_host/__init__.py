@@ -1,6 +1,11 @@
 """PAOS agent Host: conversation history, policy, and Node Core lifecycle."""
 
-from PhyAgentOS.agent_host.config import DEFAULT_SYSTEM_PROMPT, ModelConfig
+from PhyAgentOS.agent_host.config import (
+    DEFAULT_SYSTEM_PROMPT,
+    ModelConfig,
+    normalize_model_input_modalities,
+    resolve_model_input_modalities,
+)
 from PhyAgentOS.agent_host.forge_context import (
     ForgeSkillContext,
     build_forge_skill_context,
@@ -17,6 +22,11 @@ from PhyAgentOS.agent_host.host import (
     CoreUnavailableError,
     RunResult,
     RuntimeBinding,
+)
+from PhyAgentOS.agent_host.image_tool import (
+    IMAGE_TOOL_NAME,
+    execute_image_tool,
+    image_tool_declaration,
 )
 from PhyAgentOS.agent_host.protocol import PROTOCOL_VERSION, ProtocolError
 from PhyAgentOS.agent_host.skill_tools import SkillToolset, load_skill_agent_tools
@@ -49,6 +59,7 @@ __all__ = [
     "DEFAULT_SYSTEM_PROMPT",
     "ForgeSkillContext",
     "HistoryError",
+    "IMAGE_TOOL_NAME",
     "ModelConfig",
     "PROTOCOL_VERSION",
     "ProtocolError",
@@ -62,5 +73,9 @@ __all__ = [
     "WorkerStartError",
     "build_forge_skill_context",
     "default_worker_command",
+    "execute_image_tool",
+    "image_tool_declaration",
     "load_skill_agent_tools",
+    "normalize_model_input_modalities",
+    "resolve_model_input_modalities",
 ]
