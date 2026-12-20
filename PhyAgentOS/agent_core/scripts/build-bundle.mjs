@@ -1,6 +1,7 @@
 /** Build the self-contained worker artifact and its bundled license notices. */
 
 import {
+	copyFileSync,
 	existsSync,
 	readdirSync,
 	readFileSync,
@@ -12,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const workspaceRoot = resolve(packageRoot, "..");
 
 const result = await build({
 	absWorkingDir: packageRoot,
@@ -24,15 +26,51 @@ const result = await build({
 	legalComments: "eof",
 	metafile: true,
 	sourcemap: false,
+	define: {
+		PI_BUNDLED_NODE: "true",
+	},
 	banner: {
-		js: 'import { createRequire as __paosCreateRequire } from "node:module"; const require = __paosCreateRequire(import.meta.url);',
+		js: 'import { createRequire as __paosCreateRequire } from "node:module"; import { fileURLToPath as __paosFileURLToPath } from "node:url"; import { dirname as __paosDirname } from "node:path"; const require = __paosCreateRequire(import.meta.url); const __dirname = __paosDirname(__paosFileURLToPath(import.meta.url));',
 	},
 });
 
+const codemodeWorker = await build({
+	absWorkingDir: packageRoot,
+	entryPoints: [resolve(packageRoot, "dist/src/codemode_worker.js")],
+	outfile: resolve(packageRoot, "dist/codemode-worker.js"),
+	bundle: true,
+	format: "esm",
+	platform: "node",
+	target: "node22",
+	legalComments: "eof",
+	metafile: true,
+	sourcemap: false,
+});
+
+const bundledInputs = {
+	...result.metafile.inputs,
+	...codemodeWorker.metafile.inputs,
+};
 writeFileSync(
 	resolve(packageRoot, "dist/THIRD_PARTY_NOTICES.txt"),
-	collectNotices(result.metafile.inputs),
+	collectNotices(bundledInputs),
 );
+
+copyRuntimeAsset(
+	join(workspaceRoot, "node_modules/@silvia-odwyer/photon-node/photon_rs_bg.wasm"),
+	resolve(packageRoot, "dist/photon_rs_bg.wasm"),
+);
+copyRuntimeAsset(
+	join(workspaceRoot, "node_modules/quickjs-wasi/quickjs.wasm"),
+	resolve(packageRoot, "dist/quickjs.wasm"),
+);
+
+function copyRuntimeAsset(source, destination) {
+	if (!existsSync(source)) {
+		throw new Error(`missing bundled runtime asset: ${source}`);
+	}
+	copyFileSync(source, destination);
+}
 
 function collectNotices(inputs) {
 	const packages = new Map();
@@ -66,36 +104,6 @@ function collectNotices(inputs) {
 		sections.push("=".repeat(79));
 		const text = readLicenseText(entry.root);
 		sections.push(text ?? `License: ${entry.license}`);
-		sections.push("");
-	}
-
-	// Vendored upstream source is compiled into agent_model/dist before this
-	// bundle runs, so its package roots are no longer visible in the metafile.
-	const vendoredSources = [
-		["@earendil-works/pi-agent-core", "vendored pi Agent loop", "../agent_core/vendor/pi-agent-core"],
-		["@earendil-works/pi-ai", "vendored pi model protocol", "../agent_model/vendor/pi-ai"],
-		["@earendil-works/pi-schema", "vendored pi JSON Schema validator", "../agent_model/vendor/pi-schema"],
-		["@earendil-works/pi-telemetry", "vendored pi telemetry contracts", "../agent_model/vendor/pi-telemetry"],
-	];
-	for (const [name, description, relativeRoot] of vendoredSources) {
-		const root = resolve(packageRoot, relativeRoot);
-		const license = readLicenseText(root);
-		sections.push("=".repeat(79));
-		sections.push(`${name} 1.6.0 (MIT) - ${description}`);
-		sections.push("=".repeat(79));
-		sections.push(license ?? "License: MIT");
-		sections.push("");
-	}
-
-	const typeboxNotice = join(
-		packageRoot,
-		"../agent_model/vendor/pi-schema/THIRD_PARTY_NOTICES/typebox-LICENSE",
-	);
-	if (existsSync(typeboxNotice)) {
-		sections.push("=".repeat(79));
-		sections.push("TypeBox (MIT) - schema compatibility reference used by pi-schema");
-		sections.push("=".repeat(79));
-		sections.push(readFileSync(typeboxNotice, "utf8"));
 		sections.push("");
 	}
 

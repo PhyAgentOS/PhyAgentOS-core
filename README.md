@@ -29,7 +29,7 @@
 
 **PhyAgentOS is Forge infrastructure for embodied agents.** It manages versioned Forge Skills,
 locked Node artifacts, Dora runtime profiles, and the Gateway Tool API. Cognitive planning and
-model access live in a separate agent host, such as the Pi plugin, which calls Forge tools over
+model access live in a separate agent host, such as the built-in PAOS Agent, which calls Forge tools over
 the Tool API.
 
 This repository ships the `paos` CLI for Skill and Node lifecycle management, the Python Forge

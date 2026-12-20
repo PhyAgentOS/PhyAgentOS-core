@@ -9,7 +9,7 @@
 PhyAgentOS 是面向具身任务的 Forge 核心。它负责安装和运行版本化 Forge Skill、校验锁定的
 Node 制品、管理 Dora profile，并向独立的 Agent 宿主提供 Forge Gateway Tool API。
 
-认知规划、模型接入、任务账本与用户对话属于宿主。Pi 插件是参考宿主；任何能够调用本文档
+认知规划、模型接入、任务账本与用户对话属于宿主。内置 PAOS Agent 是参考宿主；任何能够调用本文档
 Tool API 的宿主都可以使用同一批 Skill。本仓库不运行 Agent loop，也不包含消息频道。
 
 ## 2. 执行边界

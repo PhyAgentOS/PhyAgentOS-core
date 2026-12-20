@@ -18,7 +18,11 @@ from PhyAgentOS.agent_host.protocol import (
 from PhyAgentOS.config.paths import get_agent_conversation_dir
 
 CONVERSATION_VERSION = 1
+CORE_BINDING_VERSION = 1
+MIGRATION_SOURCE_HOST_CONVERSATION = "host_conversation_v1"
+MIGRATION_VERSION = 1
 _SAFE_ID_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
+_SAFE_CORE_SESSION_ID_CHARS = _SAFE_ID_CHARS | {"."}
 
 
 class HistoryError(ValueError):
@@ -42,14 +46,75 @@ def _validate_conversation_id(conversation_id: str) -> str:
     return conversation_id
 
 
+@dataclass(frozen=True)
+class CoreSessionBinding:
+    """Explicit Host conversation -> Core session binding and migration provenance."""
+
+    core_session_id: str
+    version: int = CORE_BINDING_VERSION
+    migration: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "version": self.version,
+            "core_session_id": self.core_session_id,
+        }
+        if self.migration is not None:
+            payload["migration"] = self.migration
+        return payload
+
+    @classmethod
+    def from_dict(cls, value: object) -> CoreSessionBinding:
+        if not isinstance(value, dict):
+            raise HistoryError("core_binding must be a JSON object")
+        if value.get("version") != CORE_BINDING_VERSION:
+            raise HistoryError(
+                f"core_binding.version must be {CORE_BINDING_VERSION}, "
+                f"got {value.get('version')!r}"
+            )
+        session_id = value.get("core_session_id")
+        if (
+            not isinstance(session_id, str)
+            or not session_id
+            or any(character not in _SAFE_CORE_SESSION_ID_CHARS for character in session_id)
+        ):
+            raise HistoryError("core_binding.core_session_id is not a valid session id")
+        migration = value.get("migration")
+        if migration is not None:
+            if not isinstance(migration, dict):
+                raise HistoryError("core_binding.migration must be a JSON object")
+            source = migration.get("source")
+            version = migration.get("version")
+            if not isinstance(source, str) or not source:
+                raise HistoryError("core_binding.migration.source must be a non-empty string")
+            if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+                raise HistoryError(
+                    "core_binding.migration.version must be a positive integer"
+                )
+            if "lossless" in migration and migration["lossless"] is not False:
+                raise HistoryError(
+                    "core_binding.migration.lossless must be false; host migration is lossy"
+                )
+        return cls(
+            core_session_id=session_id,
+            version=CORE_BINDING_VERSION,
+            migration=migration,
+        )
+
+
 @dataclass
 class Conversation:
-    """One PAOS conversation and its ordered messages."""
+    """One PAOS conversation, its user-visible messages, and Core session binding."""
 
     conversation_id: str
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     messages: list[dict[str, Any]] = field(default_factory=list)
+    core_binding: CoreSessionBinding | None = None
+
+    @property
+    def core_session_id(self) -> str | None:
+        return self.core_binding.core_session_id if self.core_binding else None
 
     def append(self, message: dict[str, Any]) -> None:
         validate_history_message(message)
@@ -57,13 +122,16 @@ class Conversation:
         self.updated_at = time.time()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "version": CONVERSATION_VERSION,
             "conversation_id": self.conversation_id,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "messages": self.messages,
         }
+        if self.core_binding is not None:
+            payload["core_binding"] = self.core_binding.to_dict()
+        return payload
 
     @classmethod
     def from_dict(cls, value: object) -> Conversation:
@@ -83,6 +151,9 @@ class Conversation:
                 validate_history_message(message)
             except ProtocolError as error:
                 raise HistoryError(f"invalid conversation message: {error}") from error
+        core_binding = value.get("core_binding")
+        if core_binding is not None:
+            core_binding = CoreSessionBinding.from_dict(core_binding)
         created_at = value.get("created_at", time.time())
         updated_at = value.get("updated_at", created_at)
         for label, timestamp in (("created_at", created_at), ("updated_at", updated_at)):
@@ -93,6 +164,7 @@ class Conversation:
             created_at=float(created_at),
             updated_at=float(updated_at),
             messages=messages,
+            core_binding=core_binding,
         )
 
 
@@ -183,12 +255,14 @@ def normalize_history_for_model(
     *,
     timestamp: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Return valid model context with every assistant tool call paired to a result.
+    """Return a best-effort one-time migration projection for legacy Host history.
 
-    A crash can leave an assistant tool-call message without its result. The raw
-    log keeps that fact; this projection inserts an explicit unknown result so a
-    restarted Core can continue safely, without inventing or replaying a call.
-    Real tool results that were recorded are preserved in place.
+    This is only used when an unbound legacy conversation is migrated into a new
+    Core session; it is never used to seed or rebuild a bound Core session. A
+    crash can leave an assistant tool-call message without its result. The raw
+    Host display log keeps that fact; this projection inserts an explicit
+    unknown result so the migrated Core session can continue safely, without
+    inventing or replaying a call. Real tool results are preserved in place.
     """
     now = time.time() if timestamp is None else timestamp
     normalized: list[dict[str, Any]] = []
@@ -264,9 +338,13 @@ def _missing_tool_result(
 
 __all__ = [
     "CONVERSATION_VERSION",
+    "CORE_BINDING_VERSION",
+    "MIGRATION_SOURCE_HOST_CONVERSATION",
+    "MIGRATION_VERSION",
     "Conversation",
     "ConversationNotFoundError",
     "ConversationStore",
+    "CoreSessionBinding",
     "HistoryError",
     "normalize_history_for_model",
 ]

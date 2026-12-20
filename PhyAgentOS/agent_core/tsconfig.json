@@ -24,7 +24,6 @@
 	},
 	"include": [
 		"src/**/*.ts",
-		"vendor/pi-agent-core/src/index.ts",
 		"test/**/*.ts"
 	]
 }

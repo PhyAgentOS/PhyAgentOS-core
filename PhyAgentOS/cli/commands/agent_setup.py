@@ -213,6 +213,8 @@ def configure_model(current: AgentModelConfig) -> AgentModelConfig:
         context_window=current.context_window,
         reserve_tokens=current.reserve_tokens,
         keep_recent_tokens=current.keep_recent_tokens,
+        reasoning=current.reasoning,
+        thinking_level=current.thinking_level,
         input=current.input,
     )
     agent_config = config.pop("agent_host", {})

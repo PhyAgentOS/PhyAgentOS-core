@@ -43,6 +43,8 @@ class ModelConfig:
     context_window: int | None = None
     reserve_tokens: int | None = None
     keep_recent_tokens: int | None = None
+    reasoning: bool | None = None
+    thinking_level: str | None = None
     input: tuple[str, ...] | None = None
     fake_responses: tuple[dict[str, Any], ...] = field(default_factory=tuple)
 
@@ -64,6 +66,10 @@ class ModelConfig:
             payload["reserveTokens"] = self.reserve_tokens
         if self.keep_recent_tokens is not None:
             payload["keepRecentTokens"] = self.keep_recent_tokens
+        if self.reasoning is not None:
+            payload["reasoning"] = self.reasoning
+        if self.thinking_level is not None:
+            payload["thinkingLevel"] = self.thinking_level
         if self.input is not None:
             payload["input"] = list(self.input)
         if self.fake_responses:

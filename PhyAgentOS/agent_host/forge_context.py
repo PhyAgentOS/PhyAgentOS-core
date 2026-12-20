@@ -16,10 +16,12 @@ ACTION_SESSION_GAP = (
 TASK_WORKFLOW_NOTE = (
     "AgentTask workflow: create one AgentTask before any task-bound Forge call. "
     "Query results are audited on the task; Action admission/acceptance is not "
-    "completion. Poll status/result evidence, and finalize only after every "
-    "task-owned Action/Session is terminal and at least one execution exists. "
-    "When a task is active, prefer the task-bound forge_tool_query for audited "
-    "evidence; direct read-only Query tools are not written to the task journal."
+    "completion. Action start returns terminal evidence directly when observed "
+    "within its bounded wait; if it returns pending, poll status/result evidence, "
+    "and finalize only after every task-owned Action/Session is terminal and at "
+    "least one execution exists. When a task is active, prefer the task-bound "
+    "forge_tool_query for audited evidence; direct read-only Query tools are not "
+    "written to the task journal."
 )
 
 

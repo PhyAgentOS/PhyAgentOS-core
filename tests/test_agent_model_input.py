@@ -174,3 +174,27 @@ def test_agent_model_config_validates_input_modalities() -> None:
         AgentModelConfig(input=["audio"])
     with pytest.raises(ValidationError):
         AgentModelConfig(input=[])
+
+
+def test_model_config_wire_includes_reasoning_and_thinking_level() -> None:
+    config = ModelConfig(
+        provider="openai-compatible",
+        model="m",
+        base_url="http://model.test/v1",
+        reasoning=True,
+        thinking_level="high",
+    )
+    wire = config.to_wire()
+    assert wire["reasoning"] is True
+    assert wire["thinkingLevel"] == "high"
+
+
+def test_agent_config_validates_reasoning_level_and_coding_tools() -> None:
+    from PhyAgentOS.config.schema import AgentConfig
+
+    config = AgentModelConfig(thinkingLevel=" HIGH ")
+    assert config.thinking_level == "high"
+    with pytest.raises(ValidationError):
+        AgentModelConfig(thinkingLevel="")
+    assert AgentConfig(coding_tools=True).coding_tools is True
+    assert AgentConfig().coding_tools is False

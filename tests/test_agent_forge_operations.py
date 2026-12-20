@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -86,6 +87,12 @@ class MockGateway:
             "demo.session": True,
         }
         self.action_behavior = "accept"
+        self.action_complete_after_status_polls: int | None = None
+        self.action_completion_result: dict[str, Any] = {
+            "status": "succeeded",
+            "outputs": {"moved": True},
+        }
+        self.action_status_polls: dict[str, int] = {}
         self.invocations: dict[str, dict[str, Any]] = {}
         self.requests: list[tuple[str, str, dict[str, Any] | None]] = []
         self._next = 0
@@ -163,6 +170,8 @@ class MockGateway:
                     },
                 )
             invocation_id = self._invocation("action")
+            if self.action_behavior == "running":
+                self.invocations[invocation_id]["phase"] = "running"
             if self.action_behavior == "lost_response":
                 return httpx.Response(
                     504,
@@ -220,6 +229,15 @@ class MockGateway:
                     status=202,
                 )
             if request.method == "GET" and len(parts) == 1:
+                if (
+                    invocation["semantics"] == "action"
+                    and self.action_complete_after_status_polls is not None
+                ):
+                    count = self.action_status_polls.get(invocation_id, 0) + 1
+                    self.action_status_polls[invocation_id] = count
+                    if count >= self.action_complete_after_status_polls:
+                        invocation["phase"] = "completed"
+                        invocation["result"] = dict(self.action_completion_result)
                 return _ok(
                     {
                         "invocation_id": invocation_id,
@@ -1302,6 +1320,247 @@ def test_tool_status_requires_explicit_action_outcome(
     response: dict[str, Any], default: str, expected: str
 ) -> None:
     assert tool_status_from_response(response, default=default) == expected
+
+
+@pytest.mark.asyncio
+async def test_action_start_returns_terminal_evidence_within_bounded_observation(
+    tmp_path: Path,
+) -> None:
+    gateway = MockGateway()
+    gateway.action_complete_after_status_polls = 1
+    env = Env(tmp_path, gateway)
+    try:
+        task_id = await _create_task(env)
+        started = await _call(
+            env,
+            "forge_tool_start_action",
+            {"task_id": task_id, "tool_id": "demo.action", "arguments": {}},
+        )
+        assert started.is_error is False, started.content
+        assert started.details["status"] == "succeeded"
+        assert started.details["terminal"] is True
+        assert started.details["remote_state"] == "succeeded"
+        assert started.details["task_success_implied"] is False
+        assert started.details["execution"]["status"] == "succeeded"
+        assert "moved" in started.content[0]["text"]
+        invocation_id = started.details["invocation_id"]
+        assert invocation_id
+        assert invocation_id not in env.invocations
+        assert [request.action for request in env.approval_requests] == ["start_action"]
+        assert sum(
+            1
+            for method, path, _ in gateway.requests
+            if method == "POST" and path == "/tools/demo.action:invoke"
+        ) == 1
+        task = env.ops.coordinator.get_task(task_id)
+        record = task.execution_records[0]
+        assert record.status == "succeeded"
+        assert record.terminal
+        final = await _call(env, "forge_task_finalize", {"task_id": task_id})
+        assert final.is_error is False
+        assert final.details["task"]["status"] == "succeeded"
+        assert any(
+            event["event_type"] == "action_observed"
+            for event in env.ops.coordinator.store.events(task_id)
+        )
+    finally:
+        await env.close()
+
+
+@pytest.mark.asyncio
+async def test_action_start_reads_result_before_persisting_completed_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gateway = MockGateway()
+    gateway.action_complete_after_status_polls = 1
+    env = Env(tmp_path, gateway)
+    observed_statuses: list[tuple[str, str, bool]] = []
+    store = env.ops.coordinator.store
+    original_update = store.update
+
+    def capture_update(
+        task_id: str,
+        mutate: Any,
+        *,
+        event_type: str,
+        payload: dict[str, Any] | None = None,
+    ) -> Any:
+        result = original_update(
+            task_id, mutate, event_type=event_type, payload=payload
+        )
+        if event_type == "action_observed":
+            record = result.execution_records[0]
+            observed_statuses.append((event_type, record.status, record.terminal))
+        return result
+
+    monkeypatch.setattr(store, "update", capture_update)
+    try:
+        task_id = await _create_task(env)
+        started = await _call(
+            env,
+            "forge_tool_start_action",
+            {"task_id": task_id, "tool_id": "demo.action", "arguments": {}},
+        )
+        assert started.is_error is False, started.content
+        assert started.details["status"] == "succeeded"
+        assert observed_statuses == [("action_observed", "succeeded", True)]
+        invocation_id = started.details["invocation_id"]
+        paths = [path for _, path, _ in gateway.requests]
+        status_index = paths.index(f"/invocations/{invocation_id}")
+        result_index = paths.index(f"/invocations/{invocation_id}/result")
+        assert status_index < result_index
+    finally:
+        await env.close()
+
+
+@pytest.mark.asyncio
+async def test_action_start_bounded_wait_returns_pending_without_unknown(
+    tmp_path: Path,
+) -> None:
+    gateway = MockGateway()
+    gateway.action_behavior = "running"
+    env = Env(tmp_path, gateway)
+    env.ops.action_observation_timeout_s = 0.05
+    env.ops.action_observation_poll_interval_s = 0.01
+    try:
+        task_id = await _create_task(env)
+        before = time.monotonic()
+        started = await _call(
+            env,
+            "forge_tool_start_action",
+            {"task_id": task_id, "tool_id": "demo.action", "arguments": {}},
+        )
+        elapsed = time.monotonic() - before
+        assert elapsed < 1.0
+        assert started.is_error is False, started.content
+        assert started.details["status"] == "running"
+        assert started.details["terminal"] is False
+        assert started.details["remote_state"] == "running"
+        assert started.details["status"] != "unknown"
+        text = started.content[0]["text"]
+        assert "Admission is not completion" in text
+        assert "forge_tool_action_status" in text
+        assert "same invocation_id" in text
+        assert "do not start an identical action" in text
+        invocation_id = started.details["invocation_id"]
+        assert invocation_id in env.invocations
+        assert [request.action for request in env.approval_requests] == ["start_action"]
+        assert sum(
+            1
+            for method, path, _ in gateway.requests
+            if method == "POST" and path == "/tools/demo.action:invoke"
+        ) == 1
+        task = env.ops.coordinator.get_task(task_id)
+        record = task.execution_records[0]
+        assert record.status == "running"
+        assert record.terminal is False
+        assert task.status == AgentTaskStatus.EXECUTING
+
+        gateway.invocations[invocation_id]["phase"] = "completed"
+        gateway.invocations[invocation_id]["result"] = {
+            "status": "succeeded",
+            "outputs": {"moved": True},
+        }
+        observed = await _call(
+            env,
+            "forge_tool_action_result",
+            {"task_id": task_id, "invocation_id": invocation_id},
+        )
+        assert observed.is_error is False
+        assert observed.details["status"] == "succeeded"
+        final = await _call(env, "forge_task_finalize", {"task_id": task_id})
+        assert final.is_error is False
+        assert invocation_id not in env.invocations
+    finally:
+        await env.close()
+
+
+@pytest.mark.asyncio
+async def test_action_start_bound_covers_slow_status_reads(tmp_path: Path) -> None:
+    class SlowStatusClient:
+        def __init__(self, inner: Any) -> None:
+            self.inner = inner
+
+        async def invocation_status(self, invocation_id: str) -> dict[str, Any]:
+            await asyncio.sleep(10)
+            return await self.inner.invocation_status(invocation_id)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.inner, name)
+
+    gateway = MockGateway()
+    client = SlowStatusClient(gateway.client())
+    env = Env(tmp_path, gateway, client=client)
+    env.ops.action_observation_timeout_s = 0.05
+    env.ops.action_observation_poll_interval_s = 0.01
+    try:
+        task_id = await _create_task(env)
+        before = time.monotonic()
+        started = await _call(
+            env,
+            "forge_tool_start_action",
+            {"task_id": task_id, "tool_id": "demo.action", "arguments": {}},
+        )
+        elapsed = time.monotonic() - before
+        assert elapsed < 1.0
+        assert started.is_error is False
+        assert started.details["status"] == "accepted"
+        assert started.details["terminal"] is False
+        assert "observation_error" not in started.details
+        record = env.ops.coordinator.get_task(task_id).execution_records[0]
+        assert record.status == "accepted"
+        assert record.terminal is False
+        assert sum(
+            1
+            for method, path, _ in gateway.requests
+            if method == "POST" and path == "/tools/demo.action:invoke"
+        ) == 1
+    finally:
+        await env.close()
+
+
+@pytest.mark.asyncio
+async def test_action_start_observation_cancellation_preserves_pending_state(
+    tmp_path: Path,
+) -> None:
+    gateway = MockGateway()
+    gateway.action_behavior = "running"
+    env = Env(tmp_path, gateway)
+    env.ops.action_observation_timeout_s = 5.0
+    env.ops.action_observation_poll_interval_s = 0.02
+    try:
+        task_id = await _create_task(env)
+        pending = asyncio.create_task(
+            _call(
+                env,
+                "forge_tool_start_action",
+                {"task_id": task_id, "tool_id": "demo.action", "arguments": {}},
+            )
+        )
+        for _ in range(200):
+            if any(path.startswith("/invocations/") for _, path, _ in gateway.requests):
+                break
+            await asyncio.sleep(0.01)
+        else:
+            pytest.fail("action observation did not start")
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+
+        assert [request.action for request in env.approval_requests] == ["start_action"]
+        assert sum(
+            1
+            for method, path, _ in gateway.requests
+            if method == "POST" and path == "/tools/demo.action:invoke"
+        ) == 1
+        task = env.ops.coordinator.get_task(task_id)
+        record = task.execution_records[0]
+        assert record.status in {"accepted", "running", "pending"}
+        assert record.terminal is False
+        assert task.status == AgentTaskStatus.EXECUTING
+        assert record.invocation_id in env.invocations
+    finally:
+        await env.close()
 
 
 @pytest.mark.asyncio

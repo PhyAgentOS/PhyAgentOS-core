@@ -424,6 +424,59 @@ def assistant_text(text: str) -> dict[str, Any]:
     }
 
 
+def opened_message(message: dict[str, Any]) -> dict[str, Any]:
+    core_id = message.get("core_session_id") or f"core_{message['conversation_id']}"
+    if message.get("core_session_id"):
+        source = "existing"
+    elif message.get("migration"):
+        source = "migrated"
+    else:
+        source = "created"
+    payload: dict[str, Any] = {
+        "type": "opened",
+        "conversation_id": message["conversation_id"],
+        "core_session_id": core_id,
+        "session_source": source,
+    }
+    if source == "migrated":
+        migration = message["migration"]
+        payload["migration"] = {
+            "source": migration.get("source", "host_conversation_v1"),
+            "version": migration.get("version", 1),
+        }
+    return payload
+
+
+async def emit_display(
+    transport: FakeTransport,
+    run_id: str,
+    message: dict[str, Any],
+) -> None:
+    text_parts = []
+    tool_calls = []
+    for block in message.get("content", []):
+        if block.get("type") == "text":
+            text_parts.append(block.get("text", ""))
+        elif block.get("type") == "toolCall":
+            tool_calls.append(
+                {
+                    "id": block["id"],
+                    "name": block["name"],
+                    "arguments": block.get("arguments", {}),
+                }
+            )
+    display: dict[str, Any] = {
+        "type": "assistant_display",
+        "run_id": run_id,
+        "text": "".join(text_parts),
+        "stopReason": message.get("stopReason", "stop"),
+        "timestamp": message.get("timestamp", 10),
+    }
+    if tool_calls:
+        display["toolCalls"] = tool_calls
+    await transport.emit(display)
+
+
 def make_host(
     tmp_path: Path,
     *,
@@ -466,7 +519,7 @@ def workflow_factory(
         if message["type"] == "open":
             validate_open_tools(message)
             await transport.emit(
-                {"type": "opened", "conversation_id": message["conversation_id"]}
+                opened_message(message)
             )
             return
         if message["type"] == "refresh":
@@ -481,12 +534,10 @@ def workflow_factory(
             if next_step < len(steps):
                 await _emit_step(transport, message["run_id"], next_step, steps)
                 return
-            await transport.emit(
-                {
-                    "type": "message",
-                    "run_id": message["run_id"],
-                    "message": assistant_text("The robot is a piper with 7 joints."),
-                }
+            await emit_display(
+                transport,
+                message["run_id"],
+                assistant_text("The robot is a piper with 7 joints."),
             )
             await transport.emit(
                 {
@@ -522,12 +573,10 @@ async def _emit_call(
     name: str,
     arguments: dict[str, Any],
 ) -> None:
-    await transport.emit(
-        {
-            "type": "message",
-            "run_id": run_id,
-            "message": assistant_tool_call(tool_call_id, name, arguments),
-        }
+    await emit_display(
+        transport,
+        run_id,
+        assistant_tool_call(tool_call_id, name, arguments),
     )
     await transport.emit(
         {
@@ -988,7 +1037,7 @@ async def test_task_bound_forge_tools_persist_and_survive_stop_start(
         nonlocal starts, calls
         if message["type"] == "open":
             await transport.emit(
-                {"type": "opened", "conversation_id": message["conversation_id"]}
+                opened_message(message)
             )
             return
         if message["type"] == "refresh":
@@ -1021,12 +1070,10 @@ async def test_task_bound_forge_tools_persist_and_survive_stop_start(
                     {"task_description": "Read the simulation robot"},
                 )
             else:
-                await transport.emit(
-                    {
-                        "type": "message",
-                        "run_id": run_id,
-                        "message": assistant_text("Task workflow complete."),
-                    }
+                await emit_display(
+                    transport,
+                    run_id,
+                    assistant_text("Task workflow complete."),
                 )
                 await transport.emit(
                     {"type": "run_settled", "run_id": run_id, "status": "completed"}
@@ -1221,7 +1268,7 @@ async def test_other_conversation_cannot_read_or_finalize_a_task(
     async def owner_send(transport: FakeTransport, message: dict[str, Any]) -> None:
         if message["type"] == "open":
             await transport.emit(
-                {"type": "opened", "conversation_id": message["conversation_id"]}
+                opened_message(message)
             )
             return
         if message["type"] == "refresh":
@@ -1266,12 +1313,10 @@ async def test_other_conversation_cannot_read_or_finalize_a_task(
                     {"task_id": first_task_id["id"]},
                 )
             elif message["tool_name"] == "forge_task_finalize":
-                await transport.emit(
-                    {
-                        "type": "message",
-                        "run_id": message["run_id"],
-                        "message": assistant_text("owner done"),
-                    }
+                await emit_display(
+                    transport,
+                    message["run_id"],
+                    assistant_text("owner done"),
                 )
                 await transport.emit(
                     {
@@ -1311,7 +1356,7 @@ async def test_other_conversation_cannot_read_or_finalize_a_task(
     async def other_send(transport: FakeTransport, message: dict[str, Any]) -> None:
         if message["type"] == "open":
             await transport.emit(
-                {"type": "opened", "conversation_id": message["conversation_id"]}
+                opened_message(message)
             )
             return
         if message["type"] == "refresh":
@@ -1348,12 +1393,10 @@ async def test_other_conversation_cannot_read_or_finalize_a_task(
                     },
                 )
             elif message["tool_name"] == "forge_tool_query":
-                await transport.emit(
-                    {
-                        "type": "message",
-                        "run_id": message["run_id"],
-                        "message": assistant_text("other done"),
-                    }
+                await emit_display(
+                    transport,
+                    message["run_id"],
+                    assistant_text("other done"),
                 )
                 await transport.emit(
                     {

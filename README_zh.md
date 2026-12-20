@@ -29,7 +29,7 @@
 
 **PhyAgentOS 是面向具身智能体的 Forge 基础设施。** 它管理版本化 Forge Skill、锁定 Node
 制品、Dora Runtime profile 与 Gateway Tool API。认知规划与模型接入由独立的 Agent 宿主
-（例如 Pi 插件）负责，宿主通过 Tool API 调用 Forge 工具。
+（例如 PAOS 内置 Agent）负责，宿主通过 Tool API 调用 Forge 工具。
 
 本仓库提供管理 Skill 与 Node 生命周期的 `paos` CLI、Python Forge Tool API client 与
 Skill Runtime；不包含 Agent loop、模型 Provider、聊天频道或消息网关。

@@ -56,12 +56,18 @@ export PATH="$(dirname "$node_bin"):$PATH"
 
 cd "$workspace"
 
-if [ ! -d node_modules ] || [ ! -x node_modules/.bin/tsc ] || [ ! -e node_modules/@paos/agent-model ]; then
+if [ ! -d node_modules ] || [ ! -x node_modules/.bin/tsc ] || [ ! -e node_modules/@paos/agent-model ] || [ ! -e node_modules/@earendil-works/pi-coding-agent ]; then
 	printf 'Installing pinned workspace dependencies with npm ci --ignore-scripts...\n'
 	"$npm_bin" ci --ignore-scripts --include=dev --include=optional --no-audit --no-fund
 fi
 
+if [ ! -d agent/packages/ai/src/providers/data ]; then
+	printf 'Hydrating model catalog...\n'
+	"$npm_bin" run generate-models -w @earendil-works/pi-ai
+fi
+
 rm -rf agent_model/dist agent_core/dist
+"$npm_bin" run build:agent-runtime
 "$npm_bin" run build
 
 printf 'Built %s\n' "$workspace/agent_core/dist/worker.mjs"

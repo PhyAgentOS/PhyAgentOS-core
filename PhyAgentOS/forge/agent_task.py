@@ -8,6 +8,7 @@ acceptance, and it never resends an Action or Session start.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 import threading
@@ -496,6 +497,20 @@ class AgentTaskCoordinator:
                 caller_id=caller,
                 timeout_ms=timeout_ms,
             )
+        except asyncio.CancelledError:
+            self._finish_execution(
+                task_id,
+                record_id,
+                status="unknown",
+                error={
+                    "type": "CancelledError",
+                    "message": (
+                        "dispatch was cancelled before a Gateway response was "
+                        "received; the remote state is unknown"
+                    ),
+                },
+            )
+            raise
         except Exception as exc:
             status = "unknown" if isinstance(exc, ForgeToolAPITimeoutError) else "failed"
             self._finish_execution(
@@ -554,6 +569,22 @@ class AgentTaskCoordinator:
                 raise AgentTaskError("Gateway Action response omitted invocation_id")
             if not isinstance(attempt_id, str) or not attempt_id:
                 attempt_id = None
+        except asyncio.CancelledError:
+            self._finish_execution(
+                task_id,
+                record_id,
+                status="unknown",
+                invocation_id=invocation_id,
+                attempt_id=attempt_id,
+                error={
+                    "type": "CancelledError",
+                    "message": (
+                        "dispatch was cancelled before a Gateway response was "
+                        "received; the remote state is unknown"
+                    ),
+                },
+            )
+            raise
         except Exception as exc:
             remote_invocation, remote_attempt = _remote_identity(exc)
             invocation_id = remote_invocation or invocation_id
@@ -635,11 +666,18 @@ class AgentTaskCoordinator:
         self.require_action_invocation(task_id, invocation_id)
         task = self.store.get(task_id)
         client = self._client_for(task)
-        response = (
-            await client.invocation_result(invocation_id)
-            if result
-            else await client.invocation_status(invocation_id)
-        )
+        if result:
+            response = await client.invocation_result(invocation_id)
+            self.observe_action(task_id, invocation_id, response)
+            return response
+        response = await client.invocation_status(invocation_id)
+        if _completed_phase_needs_result(response):
+            result_response = await client.invocation_result(invocation_id)
+            observed = _merge_status_and_result_response(
+                response, result_response
+            )
+            self.observe_action(task_id, invocation_id, observed)
+            return observed
         self.observe_action(task_id, invocation_id, response)
         return response
 
@@ -714,6 +752,22 @@ class AgentTaskCoordinator:
                 raise AgentTaskError("Gateway Session response omitted invocation_id")
             if not isinstance(attempt_id, str) or not attempt_id:
                 attempt_id = None
+        except asyncio.CancelledError:
+            self._finish_execution(
+                task_id,
+                record_id,
+                status="unknown",
+                invocation_id=invocation_id,
+                attempt_id=attempt_id,
+                error={
+                    "type": "CancelledError",
+                    "message": (
+                        "dispatch was cancelled before a Gateway response was "
+                        "received; the remote state is unknown"
+                    ),
+                },
+            )
+            raise
         except Exception as exc:
             remote_invocation, remote_attempt = _remote_identity(exc)
             invocation_id = remote_invocation or invocation_id
@@ -1321,6 +1375,48 @@ class AgentTaskCoordinator:
             if client is not None:
                 return client
         return self.client
+
+
+def _completed_phase_needs_result(response: dict[str, Any]) -> bool:
+    """Whether a status snapshot reports completion without result detail.
+
+    A completed phase alone is not enough to persist a terminal status:
+    the detailed result must be read first so success/failure and pending
+    result availability are not collapsed into ``unknown``.
+    """
+    data = _response_data(response)
+    phase = data.get("phase") or data.get("state")
+    status = data.get("status")
+    completed = any(
+        isinstance(value, str) and value.lower() == "completed"
+        for value in (phase, status)
+    )
+    if not completed:
+        return False
+    return _result_detail_status(data.get("result")) is None
+
+
+def _merge_status_and_result_response(
+    status_response: dict[str, Any],
+    result_response: dict[str, Any],
+) -> dict[str, Any]:
+    """Keep status context while attaching detailed result evidence."""
+    result_data = _response_data(result_response)
+    result = result_data.get("result")
+    if _result_detail_status(result) is None:
+        return result_response
+    if isinstance(status_response.get("data"), dict):
+        merged = dict(status_response)
+        data = dict(status_response["data"])
+        data["result"] = result
+        merged["data"] = data
+        return merged
+    merged = dict(result_response)
+    if "data" in merged:
+        data = dict(result_data)
+        data["result"] = result
+        merged["data"] = data
+    return merged
 
 
 def tool_status_from_response(response: dict[str, Any], *, default: str) -> str:

@@ -24,7 +24,6 @@
 	},
 	"include": [
 		"src/**/*.ts",
-		"vendor/pi-ai/src/index.ts",
 		"test/**/*.ts"
 	]
 }

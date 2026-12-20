@@ -19,7 +19,9 @@ def agent_chat(
         None, "--conversation", "-c", help="Conversation ID to open or resume"
     ),
     provider: str | None = typer.Option(
-        None, "--provider", help="Model provider (openai-compatible or fake)"
+        None,
+        "--provider",
+        help="Model provider (openai-compatible, fake, or a built-in provider such as openai or anthropic)",
     ),
     model: str | None = typer.Option(None, "--model", help="Model name"),
     base_url: str | None = typer.Option(
@@ -47,6 +49,24 @@ def agent_chat(
         None,
         "--keep-recent-tokens",
         help="Recent tokens kept verbatim by compaction (default: 20000)",
+    ),
+    reasoning: bool | None = typer.Option(
+        None,
+        "--reasoning/--no-reasoning",
+        help="Whether the configured model supports thinking/reasoning",
+    ),
+    thinking_level: str | None = typer.Option(
+        None,
+        "--thinking-level",
+        help="Reasoning level (off, minimal, low, medium, high, xhigh, max)",
+    ),
+    coding_tools: bool = typer.Option(
+        False,
+        "--coding-tools",
+        help=(
+            "Enable built-in coding tools (read, bash, edit, write, grep, find, ls) "
+            "in the task workspace; file changes and shell calls require Host approval"
+        ),
     ),
     fake_response: list[str] | None = typer.Option(
         None,
@@ -134,6 +154,15 @@ def agent_chat(
         if keep_recent_tokens is not None
         else settings.model.keep_recent_tokens
     )
+    selected_reasoning = (
+        reasoning if reasoning is not None else settings.model.reasoning
+    )
+    selected_thinking_level = (
+        thinking_level
+        if thinking_level is not None
+        else settings.model.thinking_level
+    )
+    selected_coding_tools = coding_tools or settings.coding_tools
     try:
         if model_input is not None:
             configured_input = normalize_model_input_modalities(
@@ -182,6 +211,8 @@ def agent_chat(
             context_window=selected_context_window,
             reserve_tokens=selected_reserve_tokens,
             keep_recent_tokens=selected_keep_recent_tokens,
+            reasoning=selected_reasoning,
+            thinking_level=selected_thinking_level,
             input=resolved_input,
         )
     except ValueError as error:
@@ -292,12 +323,23 @@ def agent_chat(
                 "[yellow]This opens a task-bound Forge Session that can receive "
                 "physical execution updates.[/yellow]"
             )
+        elif request.action == "execute_local_tool":
+            console.print(
+                "[yellow]This runs a local coding tool in the agent workspace and may "
+                "change files or execute shell commands.[/yellow]"
+            )
         if not can_prompt():
             return ApprovalDecision(
                 False, "host approval requires an interactive terminal"
             )
         try:
-            subject = "Forge" if task_id else "Skill"
+            subject = (
+                "Forge"
+                if task_id
+                else "local coding tool"
+                if request.action == "execute_local_tool"
+                else "Skill"
+            )
             approved = await asyncio.to_thread(
                 typer.confirm,
                 f"Allow {subject} {request.action}?",
@@ -340,6 +382,7 @@ def agent_chat(
                 catalog=catalog,
                 state_store=state_store,
                 task_workspace=task_workspace,
+                coding_tools=selected_coding_tools,
             )
             exit_code = await AgentChatTUI(console).run(host, message)
             if exit_code:

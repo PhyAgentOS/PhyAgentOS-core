@@ -12,9 +12,6 @@ class RepositoryGuardTests(unittest.TestCase):
         removed_trees = [
             "agent/experience",
             "agent/agent_core",
-            "agent/apps",
-            "agent/packages",
-            "agent/package.json",
             "agent/node_modules",
             "bus",
             "channels",

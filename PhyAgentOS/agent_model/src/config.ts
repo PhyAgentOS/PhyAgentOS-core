@@ -2,6 +2,7 @@
 
 export interface FakeResponse {
 	text?: string;
+	thinking?: string;
 	toolCalls?: Array<{
 		id?: string;
 		name: string;
@@ -21,6 +22,8 @@ export interface ModelConfig {
 	contextWindow?: number;
 	reserveTokens?: number;
 	keepRecentTokens?: number;
+	reasoning?: boolean;
+	thinkingLevel?: string;
 	input?: Array<"text" | "image">;
 	fakeResponses?: FakeResponse[];
 }

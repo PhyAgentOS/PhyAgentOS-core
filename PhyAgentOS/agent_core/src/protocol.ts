@@ -4,7 +4,23 @@ import type { ModelConfig } from "@paos/agent-model";
 
 export type { FakeResponse, ModelConfig } from "@paos/agent-model";
 
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
+
+/**
+ * Maximum UTF-8 byte length of one encoded JSONL protocol line, including its
+ * trailing newline. Intentionally much larger than asyncio's 64 KiB default:
+ * one line can carry a base64 image tool result or user message (~13.4 MiB for
+ * a 10 MiB image), a large streamed assistant/thinking or compaction payload,
+ * or an export-sized diagnostic. Both sides reject over-limit lines clearly
+ * instead of truncating them.
+ */
+export const MAX_PROTOCOL_LINE_BYTES = 64 * 1024 * 1024;
+
+/** Bounded read-only session export page limits (response stays far below one line). */
+export const DEFAULT_SESSION_EXPORT_MAX_ENTRIES = 20;
+export const MAX_SESSION_EXPORT_MAX_ENTRIES = 200;
+export const DEFAULT_SESSION_EXPORT_MAX_BYTES = 8 * 1024 * 1024;
+export const MAX_SESSION_EXPORT_MAX_BYTES = 32 * 1024 * 1024;
 
 export interface TextBlock {
 	type: "text";
@@ -19,6 +35,11 @@ export interface ImageBlock {
 
 export type ContentBlock = TextBlock | ImageBlock;
 
+export interface ThinkingBlock {
+	type: "thinking";
+	thinking: string;
+}
+
 export interface ToolCallBlock {
 	type: "toolCall";
 	id: string;
@@ -26,7 +47,7 @@ export interface ToolCallBlock {
 	arguments: Record<string, unknown>;
 }
 
-export type AssistantContent = TextBlock | ToolCallBlock;
+export type AssistantContent = TextBlock | ThinkingBlock | ToolCallBlock;
 
 export interface UserMessage {
 	role: "user";
@@ -75,6 +96,17 @@ export interface ToolDeclaration {
 	parameters: Record<string, unknown>;
 }
 
+export interface OpenMigration {
+	source: string;
+	version: number;
+	history: HistoryMessage[];
+}
+
+export interface MigrationMarker {
+	source: string;
+	version: number;
+}
+
 export interface OpenMessage {
 	type: "open";
 	protocol_version: number;
@@ -82,15 +114,42 @@ export interface OpenMessage {
 	system_prompt: string;
 	/** Host-owned PAOS Forge/Skill context; replaced by every refresh. */
 	system_context?: string;
-	history: HistoryMessage[];
+	/** Explicitly bound Core session id; opens that exact session or fails. */
+	core_session_id?: string;
+	/** One-time explicit migration for an unbound legacy Host conversation. */
+	migration?: OpenMigration;
 	tools: ToolDeclaration[];
 	model: ModelConfig;
+	/** Working directory for built-in coding tools and resource discovery. */
+	cwd?: string;
+	/** PAOS-owned agent configuration and session directory. */
+	agent_dir?: string;
+	/** Enable built-in coding tools in addition to Host tools. */
+	coding_tools?: boolean;
 }
 
 export interface PromptMessage {
 	type: "prompt";
 	run_id: string;
 	message: UserMessage;
+}
+
+export interface SteerMessage {
+	type: "steer";
+	run_id: string;
+	message: UserMessage;
+}
+
+export interface FollowUpMessage {
+	type: "follow_up";
+	run_id: string;
+	message: UserMessage;
+}
+
+export interface CompactMessage {
+	type: "compact";
+	run_id: string;
+	custom_instructions?: string;
 }
 
 export interface RefreshMessage {
@@ -101,6 +160,25 @@ export interface RefreshMessage {
 	tools: ToolDeclaration[];
 }
 
+export interface SessionExportRequestMessage {
+	type: "session_export";
+	request_id: string;
+	conversation_id: string;
+	core_session_id: string;
+	cursor?: string;
+	max_entries?: number;
+	max_bytes?: number;
+}
+
+export interface SessionExportResultMessage {
+	type: "session_export_result";
+	request_id: string;
+	conversation_id: string;
+	core_session_id: string;
+	messages: HistoryMessage[];
+	next_cursor: string | null;
+}
+
 export interface ToolResultWireMessage {
 	type: "tool_result";
 	run_id: string;
@@ -109,6 +187,15 @@ export interface ToolResultWireMessage {
 	content: ContentBlock[];
 	is_error: boolean;
 	details?: unknown;
+}
+
+export interface LocalToolAuthorizationMessage {
+	type: "local_tool_authorization";
+	run_id: string;
+	tool_call_id: string;
+	approved: boolean;
+	approved_by?: string;
+	reason?: string;
 }
 
 export interface AbortMessage {
@@ -123,8 +210,14 @@ export interface CloseMessage {
 export type IncomingMessage =
 	| OpenMessage
 	| PromptMessage
+	| SteerMessage
+	| FollowUpMessage
+	| CompactMessage
 	| RefreshMessage
+	| SessionExportRequestMessage
 	| ToolResultWireMessage
+	| LocalToolAuthorizationMessage
+	| LocalToolResultWireMessage
 	| AbortMessage
 	| CloseMessage;
 
@@ -136,6 +229,9 @@ export interface ReadyWireMessage {
 export interface OpenedWireMessage {
 	type: "opened";
 	conversation_id: string;
+	core_session_id: string;
+	session_source: "existing" | "created" | "migrated";
+	migration?: MigrationMarker;
 }
 
 export interface TextDeltaWireMessage {
@@ -144,10 +240,32 @@ export interface TextDeltaWireMessage {
 	delta: string;
 }
 
-export interface MessageWireMessage {
-	type: "message";
+export interface ThinkingDeltaWireMessage {
+	type: "thinking_delta";
 	run_id: string;
-	message: AssistantMessage;
+	delta: string;
+}
+
+export interface AssistantDisplayToolCall {
+	id: string;
+	name: string;
+	arguments: Record<string, unknown>;
+}
+
+/**
+ * Lightweight user-visible projection of one assistant message. It carries
+ * display text, tool-call audit metadata, stop reason, usage, and errors, but
+ * never the model-context thinking blocks or complete session history.
+ */
+export interface AssistantDisplayWireMessage {
+	type: "assistant_display";
+	run_id: string;
+	text: string;
+	stopReason: string;
+	timestamp: number;
+	toolCalls?: AssistantDisplayToolCall[];
+	usage?: unknown;
+	errorMessage?: string;
 }
 
 export interface ToolCallWireMessage {
@@ -158,6 +276,26 @@ export interface ToolCallWireMessage {
 	arguments: Record<string, unknown>;
 }
 
+export interface LocalToolCallWireMessage {
+	type: "local_tool_call";
+	run_id: string;
+	tool_call_id: string;
+	name: string;
+	arguments: Record<string, unknown>;
+	mutating: boolean;
+}
+
+export interface LocalToolResultWireMessage {
+	type: "local_tool_result";
+	run_id: string;
+	tool_call_id: string;
+	name: string;
+	arguments: Record<string, unknown>;
+	content: ContentBlock[];
+	is_error: boolean;
+	approved_by?: string;
+}
+
 export interface RunSettledWireMessage {
 	type: "run_settled";
 	run_id: string;
@@ -165,11 +303,35 @@ export interface RunSettledWireMessage {
 	error?: string;
 }
 
-/** Replacement history after older messages were summarized and compacted. */
-export interface HistoryCompactedWireMessage {
-	type: "history_compacted";
+export interface RetryWireMessage {
+	type: "retry";
 	run_id: string;
-	messages: HistoryMessage[];
+	status: "start" | "end";
+	attempt?: number;
+	maxAttempts?: number;
+	delayMs?: number;
+	success?: boolean;
+	errorMessage?: string;
+	finalError?: string;
+}
+
+export interface CompactionWireMessage {
+	type: "compaction";
+	run_id: string;
+	status: "start" | "end";
+	reason: "manual" | "threshold" | "overflow";
+	aborted?: boolean;
+	willRetry?: boolean;
+	tokensBefore?: number;
+	summary?: string;
+	errorMessage?: string;
+}
+
+export interface QueueUpdateWireMessage {
+	type: "queue_update";
+	run_id: string;
+	steering: string[];
+	followUp: string[];
 }
 
 export interface ErrorWireMessage {
@@ -182,15 +344,30 @@ export type OutgoingMessage =
 	| ReadyWireMessage
 	| OpenedWireMessage
 	| TextDeltaWireMessage
-	| MessageWireMessage
+	| ThinkingDeltaWireMessage
+	| AssistantDisplayWireMessage
 	| ToolCallWireMessage
+	| LocalToolCallWireMessage
+	| LocalToolResultWireMessage
 	| RunSettledWireMessage
-	| HistoryCompactedWireMessage
+	| SessionExportResultMessage
+	| RetryWireMessage
+	| CompactionWireMessage
+	| QueueUpdateWireMessage
 	| ErrorWireMessage;
 
 export class ProtocolError extends Error {}
 
-export function decodeIncomingMessage(line: string): IncomingMessage {
+export function decodeIncomingMessage(
+	line: string,
+	maxBytes: number = MAX_PROTOCOL_LINE_BYTES,
+): IncomingMessage {
+	const size = Buffer.byteLength(line, "utf8");
+	if (size > maxBytes) {
+		throw new ProtocolError(
+			`protocol line is ${size} bytes, exceeding the ${maxBytes}-byte limit`,
+		);
+	}
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(line);
@@ -205,10 +382,44 @@ export function decodeIncomingMessage(line: string): IncomingMessage {
 			return validateOpen(parsed);
 		case "prompt":
 			return validatePrompt(parsed);
+		case "steer":
+			return { type: "steer", run_id: requiredString(parsed, "run_id"), message: validatePromptUser(parsed) };
+		case "follow_up":
+			return { type: "follow_up", run_id: requiredString(parsed, "run_id"), message: validatePromptUser(parsed) };
+		case "compact":
+			if (
+				parsed.custom_instructions !== undefined &&
+				typeof parsed.custom_instructions !== "string"
+			) {
+				throw new ProtocolError("compact.custom_instructions must be a string");
+			}
+			return {
+				type: "compact",
+				run_id: requiredString(parsed, "run_id"),
+				...(typeof parsed.custom_instructions === "string"
+					? { custom_instructions: parsed.custom_instructions }
+					: {}),
+			};
 		case "refresh":
 			return validateRefresh(parsed);
+		case "session_export":
+			return validateSessionExportRequest(parsed);
 		case "tool_result":
 			return validateToolResult(parsed);
+		case "local_tool_authorization":
+			if (typeof parsed.approved !== "boolean") {
+				throw new ProtocolError("local_tool_authorization.approved must be a boolean");
+			}
+			return {
+				type: "local_tool_authorization",
+				run_id: requiredString(parsed, "run_id"),
+				tool_call_id: requiredString(parsed, "tool_call_id"),
+				approved: parsed.approved,
+				...(typeof parsed.approved_by === "string" ? { approved_by: parsed.approved_by } : {}),
+				...(typeof parsed.reason === "string" ? { reason: parsed.reason } : {}),
+			};
+		case "local_tool_result":
+			return validateLocalToolResult(parsed);
 		case "abort":
 			return {
 				type: "abort",
@@ -221,8 +432,18 @@ export function decodeIncomingMessage(line: string): IncomingMessage {
 	}
 }
 
-export function encodeOutgoingMessage(message: OutgoingMessage): string {
-	return `${JSON.stringify(message)}\n`;
+export function encodeOutgoingMessage(
+	message: OutgoingMessage,
+	maxBytes: number = MAX_PROTOCOL_LINE_BYTES,
+): string {
+	const line = `${JSON.stringify(message)}\n`;
+	const size = Buffer.byteLength(line, "utf8");
+	if (size > maxBytes) {
+		throw new ProtocolError(
+			`outgoing protocol line is ${size} bytes, exceeding the ${maxBytes}-byte limit`,
+		);
+	}
+	return line;
 }
 
 function validateOpen(value: Record<string, unknown>): OpenMessage {
@@ -231,8 +452,27 @@ function validateOpen(value: Record<string, unknown>): OpenMessage {
 			`unsupported protocol_version ${String(value.protocol_version)}; expected ${PROTOCOL_VERSION}`,
 		);
 	}
-	const history = value.history;
-	if (!Array.isArray(history)) throw new ProtocolError("open.history must be an array");
+	if ("history" in value) {
+		throw new ProtocolError(
+			"open.history is no longer supported; use open.migration.history for a one-time migration",
+		);
+	}
+	const coreSessionId = value.core_session_id;
+	if (
+		coreSessionId !== undefined &&
+		(typeof coreSessionId !== "string" || !coreSessionId)
+	) {
+		throw new ProtocolError("open.core_session_id must be a non-empty string");
+	}
+	let migration: OpenMigration | undefined;
+	if (value.migration !== undefined) {
+		if (coreSessionId !== undefined) {
+			throw new ProtocolError(
+				"open cannot combine core_session_id with migration history",
+			);
+		}
+		migration = validateOpenMigration(value.migration);
+	}
 	const tools = value.tools;
 	if (!Array.isArray(tools)) throw new ProtocolError("open.tools must be an array");
 	const model = value.model;
@@ -255,15 +495,46 @@ function validateOpen(value: Record<string, unknown>): OpenMessage {
 	if (value.system_context !== undefined && typeof value.system_context !== "string") {
 		throw new ProtocolError("open.system_context must be a string");
 	}
+	for (const field of ["cwd", "agent_dir"] as const) {
+		if (value[field] !== undefined && (typeof value[field] !== "string" || !value[field])) {
+			throw new ProtocolError(`open.${field} must be a non-empty string`);
+		}
+	}
+	if (value.coding_tools !== undefined && typeof value.coding_tools !== "boolean") {
+		throw new ProtocolError("open.coding_tools must be a boolean");
+	}
 	return {
 		type: "open",
 		protocol_version: PROTOCOL_VERSION,
 		conversation_id: requiredString(value, "conversation_id"),
 		system_prompt: typeof value.system_prompt === "string" ? value.system_prompt : fail("open.system_prompt must be a string"),
 		...(typeof value.system_context === "string" ? { system_context: value.system_context } : {}),
-		history: history.map((entry) => validateHistoryMessage(entry)),
+		...(typeof value.core_session_id === "string"
+			? { core_session_id: value.core_session_id }
+			: {}),
+		...(migration === undefined ? {} : { migration }),
+		...(typeof value.cwd === "string" ? { cwd: value.cwd } : {}),
+		...(typeof value.agent_dir === "string" ? { agent_dir: value.agent_dir } : {}),
+		...(typeof value.coding_tools === "boolean" ? { coding_tools: value.coding_tools } : {}),
 		tools: tools.map((entry) => validateToolDeclaration(entry)),
 		model: model as unknown as ModelConfig,
+	};
+}
+
+function validateOpenMigration(value: unknown): OpenMigration {
+	if (!isRecord(value)) throw new ProtocolError("open.migration must be an object");
+	const source = requiredString(value, "source");
+	const version = value.version;
+	if (typeof version !== "number" || !Number.isInteger(version) || version < 1) {
+		throw new ProtocolError("open.migration.version must be a positive integer");
+	}
+	if (!Array.isArray(value.history)) {
+		throw new ProtocolError("open.migration.history must be an array");
+	}
+	return {
+		source,
+		version,
+		history: value.history.map((entry) => validateHistoryMessage(entry)),
 	};
 }
 
@@ -290,15 +561,48 @@ function validateRefresh(value: Record<string, unknown>): RefreshMessage {
 	};
 }
 
-function validatePrompt(value: Record<string, unknown>): PromptMessage {
+function validateSessionExportRequest(
+	value: Record<string, unknown>,
+): SessionExportRequestMessage {
+	if (
+		value.cursor !== undefined &&
+		(typeof value.cursor !== "string" || !value.cursor)
+	) {
+		throw new ProtocolError("session_export.cursor must be a non-empty string");
+	}
+	for (const field of ["max_entries", "max_bytes"] as const) {
+		const item = value[field];
+		if (
+			item !== undefined &&
+			(typeof item !== "number" || !Number.isInteger(item) || item < 1)
+		) {
+			throw new ProtocolError(`session_export.${field} must be a positive integer`);
+		}
+	}
+	return {
+		type: "session_export",
+		request_id: requiredString(value, "request_id"),
+		conversation_id: requiredString(value, "conversation_id"),
+		core_session_id: requiredString(value, "core_session_id"),
+		...(typeof value.cursor === "string" ? { cursor: value.cursor } : {}),
+		...(typeof value.max_entries === "number" ? { max_entries: value.max_entries } : {}),
+		...(typeof value.max_bytes === "number" ? { max_bytes: value.max_bytes } : {}),
+	};
+}
+
+function validatePromptUser(value: Record<string, unknown>): UserMessage {
 	const message = validateHistoryMessage(value.message);
 	if (message.role !== "user") {
 		throw new ProtocolError("prompt.message must be a user message");
 	}
+	return message;
+}
+
+function validatePrompt(value: Record<string, unknown>): PromptMessage {
 	return {
 		type: "prompt",
 		run_id: requiredString(value, "run_id"),
-		message,
+		message: validatePromptUser(value),
 	};
 }
 
@@ -317,6 +621,22 @@ function validateToolResult(value: Record<string, unknown>): ToolResultWireMessa
 		content: value.content.map((block) => validateContentBlock(block)),
 		is_error: value.is_error,
 		details: value.details,
+	};
+}
+
+function validateLocalToolResult(value: Record<string, unknown>): LocalToolResultWireMessage {
+	if (!Array.isArray(value.content)) throw new ProtocolError("local_tool_result.content must be an array");
+	if (typeof value.is_error !== "boolean") throw new ProtocolError("local_tool_result.is_error must be a boolean");
+	if (!isRecord(value.arguments)) throw new ProtocolError("local_tool_result.arguments must be an object");
+	return {
+		type: "local_tool_result",
+		run_id: requiredString(value, "run_id"),
+		tool_call_id: requiredString(value, "tool_call_id"),
+		name: requiredString(value, "name"),
+		arguments: value.arguments,
+		content: value.content.map((block) => validateContentBlock(block)),
+		is_error: value.is_error,
+		...(typeof value.approved_by === "string" ? { approved_by: value.approved_by } : {}),
 	};
 }
 
@@ -364,7 +684,11 @@ export function validateHistoryMessage(value: unknown): HistoryMessage {
 			content: value.content.map((block) => validateAssistantBlock(block)),
 			stopReason: typeof value.stopReason === "string" ? value.stopReason : "stop",
 			timestamp: value.timestamp,
-			errorMessage: typeof value.errorMessage === "string" ? value.errorMessage : undefined,
+			...(typeof value.errorMessage === "string" ? { errorMessage: value.errorMessage } : {}),
+			...(typeof value.api === "string" ? { api: value.api } : {}),
+			...(typeof value.provider === "string" ? { provider: value.provider } : {}),
+			...(typeof value.model === "string" ? { model: value.model } : {}),
+			...(value.usage === undefined ? {} : { usage: value.usage }),
 		};
 	}
 	if (!Array.isArray(value.content)) {
@@ -399,6 +723,12 @@ function validateAssistantBlock(value: unknown): AssistantContent {
 	}
 	if (value.type === "text") {
 		return validateTextBlock(value);
+	}
+	if (value.type === "thinking") {
+		return {
+			type: "thinking",
+			thinking: typeof value.thinking === "string" ? value.thinking : fail("thinking.thinking must be a string"),
+		};
 	}
 	if (value.type === "toolCall") {
 		if (!isRecord(value.arguments)) {

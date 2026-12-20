@@ -3,7 +3,7 @@
 	"version": "0.1.0",
 	"private": true,
 	"type": "module",
-	"description": "PAOS model adapter over a vendored pi-ai source subset.",
+	"description": "PAOS model adapter over pi-ai.",
 	"engines": {
 		"node": ">=22.19.0"
 	},
@@ -16,8 +16,8 @@
 		}
 	},
 	"dependencies": {
-		"openai": "7.59.0",
-		"partial-json": "0.1.7"
+		"@earendil-works/pi-ai": "1.6.0",
+		"@earendil-works/pi-schema": "1.6.0"
 	},
 	"scripts": {
 		"build": "tsc -p tsconfig.json",

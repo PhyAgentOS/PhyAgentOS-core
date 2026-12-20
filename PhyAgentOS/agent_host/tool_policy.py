@@ -117,6 +117,8 @@ class ToolPolicy:
         catalog: Any | None = None,
         conversation_id: str | None = None,
         task_workspace: str | Path | None = None,
+        action_observation_timeout_s: float | None = None,
+        action_observation_poll_interval_s: float | None = None,
     ) -> None:
         self.toolset = toolset
         self._query_toolset = toolset
@@ -134,6 +136,8 @@ class ToolPolicy:
         self._task_workspace = (
             Path(task_workspace).expanduser() if task_workspace is not None else None
         )
+        self._action_observation_timeout_s = action_observation_timeout_s
+        self._action_observation_poll_interval_s = action_observation_poll_interval_s
         self._forge_operations: Any | None = None
         self._forge_tool_ids: tuple[str, ...] = ()
         self._forge_tools_error: str | None = None
@@ -232,6 +236,8 @@ class ToolPolicy:
         catalog: Any | None = None,
         conversation_id: str | None = None,
         task_workspace: str | Path | None = None,
+        action_observation_timeout_s: float | None = None,
+        action_observation_poll_interval_s: float | None = None,
     ) -> ToolPolicy:
         """Discover the conversation's visible Query tools and bind them."""
         toolset = ForgeQueryTools(client, tool_ids=tool_ids)
@@ -247,6 +253,8 @@ class ToolPolicy:
             catalog=catalog,
             conversation_id=conversation_id,
             task_workspace=task_workspace,
+            action_observation_timeout_s=action_observation_timeout_s,
+            action_observation_poll_interval_s=action_observation_poll_interval_s,
         )
         policy._owns_query_toolset = True
         return policy
@@ -421,6 +429,10 @@ class ToolPolicy:
                 origin_session_key=self._conversation_id,
                 approval=(
                     self._forge_approval if self._approval is not None else None
+                ),
+                action_observation_timeout_s=self._action_observation_timeout_s,
+                action_observation_poll_interval_s=(
+                    self._action_observation_poll_interval_s
                 ),
             )
             self._forge_tool_ids = tool_ids
@@ -806,6 +818,18 @@ class ToolPolicy:
         if not isinstance(decision, ApprovalDecision):
             return ApprovalDecision(False, "approval channel returned an invalid result")
         return decision
+
+    async def approve_local_tool(self, name: str, arguments: dict[str, Any]) -> ApprovalDecision:
+        """Ask the Host approval channel before a local coding tool changes state."""
+        if self._approval is None:
+            return ApprovalDecision(False, "no Host approval channel")
+        return await self._approve(
+            ApprovalRequest(
+                action="execute_local_tool",
+                tool_name=name,
+                arguments=dict(arguments),
+            )
+        )
 
     async def close(self) -> None:
         retired = list(self._retired_toolsets)

@@ -10,7 +10,7 @@ PhyAgentOS is the Forge core for embodied tasks. It installs and runs versioned 
 verifies locked Node artifacts, manages Dora profiles, and exposes the Forge Gateway Tool API to an
 independent agent host.
 
-Cognitive planning, model access, task ledgers, and user conversations belong to the host. The Pi
+Cognitive planning, model access, task ledgers, and user conversations belong to the host. The built-in PAOS Agent
 plugin is the reference host; any host that can call the documented Tool API can use the same
 Skills. This repository does not run an agent loop or message channels.
 

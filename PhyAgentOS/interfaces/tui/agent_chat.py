@@ -32,17 +32,30 @@ class AgentChatTUI:
         self.show_session(host)
         if message is not None:
             return 0 if await self._submit(host, message) else 1
-        self.console.print("[dim]Type /exit to leave.[/dim]")
+        self.console.print(
+            "[dim]Commands: /compact [instructions], /exit.[/dim]"
+        )
         while True:
             try:
                 text = await asyncio.to_thread(input, "you> ")
             except (EOFError, KeyboardInterrupt):
                 self.console.print()
                 break
-            if not text.strip():
+            stripped = text.strip()
+            if not stripped:
                 continue
-            if text.strip() in {"/exit", "/quit", "exit", "quit"}:
+            if stripped in {"/exit", "/quit", "exit", "quit"}:
                 break
+            if stripped == "/compact" or stripped.startswith("/compact "):
+                instructions = stripped[len("/compact") :].strip() or None
+                result = await host.compact(instructions)
+                if result.ok:
+                    self.console.print("[dim]Compacted conversation history.[/dim]")
+                else:
+                    self.console.print(
+                        f"[red]Compaction failed: {result.error}[/red]"
+                    )
+                continue
             await self._submit(host, text)
         return 0
 

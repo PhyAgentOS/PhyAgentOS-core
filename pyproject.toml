@@ -47,6 +47,7 @@ allow-direct-references = true
 [tool.hatch.build.targets.wheel]
 packages = ["PhyAgentOS"]
 exclude = [
+    "PhyAgentOS/agent/**",
     "PhyAgentOS/agent_core/**",
     "PhyAgentOS/agent_model/**",
     "**/node_modules/**",
@@ -58,8 +59,11 @@ exclude = [
 
 [tool.hatch.build.targets.wheel.force-include]
 "PhyAgentOS/agent_core/dist/worker.mjs" = "PhyAgentOS/agent_core/dist/worker.mjs"
+"PhyAgentOS/agent_core/dist/codemode-worker.js" = "PhyAgentOS/agent_core/dist/codemode-worker.js"
+"PhyAgentOS/agent_core/dist/photon_rs_bg.wasm" = "PhyAgentOS/agent_core/dist/photon_rs_bg.wasm"
+"PhyAgentOS/agent_core/dist/quickjs.wasm" = "PhyAgentOS/agent_core/dist/quickjs.wasm"
 "PhyAgentOS/agent_core/dist/THIRD_PARTY_NOTICES.txt" = "PhyAgentOS/agent_core/dist/THIRD_PARTY_NOTICES.txt"
-"PhyAgentOS/agent_core/vendor/pi-agent-core/LICENSE" = "PhyAgentOS/agent_core/licenses/pi-LICENSE"
+"PhyAgentOS/agent/LICENSE" = "PhyAgentOS/agent_core/licenses/pi-LICENSE"
 
 [tool.hatch.build]
 include = [
@@ -70,6 +74,9 @@ include = [
 exclude = ["**/node_modules/**", "**/__pycache__/**"]
 artifacts = [
     "PhyAgentOS/agent_core/dist/worker.mjs",
+    "PhyAgentOS/agent_core/dist/codemode-worker.js",
+    "PhyAgentOS/agent_core/dist/photon_rs_bg.wasm",
+    "PhyAgentOS/agent_core/dist/quickjs.wasm",
     "PhyAgentOS/agent_core/dist/THIRD_PARTY_NOTICES.txt",
 ]
 include = [
@@ -85,6 +92,7 @@ include = [
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+extend-exclude = ["PhyAgentOS/agent"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "N", "W"]

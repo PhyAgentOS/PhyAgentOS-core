@@ -2,23 +2,35 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Sequence
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Coroutine, Sequence
 
 from PhyAgentOS.agent_host.config import DEFAULT_SYSTEM_PROMPT, ModelConfig
-from PhyAgentOS.agent_host.context import (
-    build_open_message,
+from PhyAgentOS.agent_host.context import build_open_message
+from PhyAgentOS.agent_host.history import (
+    MIGRATION_SOURCE_HOST_CONVERSATION,
+    MIGRATION_VERSION,
+    Conversation,
+    ConversationStore,
+    CoreSessionBinding,
     normalize_history_for_model,
 )
-from PhyAgentOS.agent_host.history import Conversation, ConversationStore
 from PhyAgentOS.agent_host.protocol import (
     ProtocolError,
     tool_result_message,
     user_message,
+    validate_compact_message,
     validate_core_message,
+    validate_local_tool_authorization,
+    validate_open_message,
     validate_refresh_message,
+    validate_session_export_message,
+    validate_steer_message,
 )
 from PhyAgentOS.agent_host.skill_tools import SkillToolset
 from PhyAgentOS.agent_host.tool_policy import (
@@ -59,7 +71,35 @@ class RunResult:
         return self.status == "completed"
 
 
+@dataclass(frozen=True)
+class SessionExportPage:
+    """One bounded, read-only page of Core-owned full model history."""
+
+    conversation_id: str
+    core_session_id: str
+    messages: list[dict[str, Any]]
+    next_cursor: str | None = None
+
+    @property
+    def has_more(self) -> bool:
+        return self.next_cursor is not None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "conversation_id": self.conversation_id,
+            "core_session_id": self.core_session_id,
+            "messages": self.messages,
+            "next_cursor": self.next_cursor,
+        }
+
+    def __getitem__(self, key: str) -> Any:
+        return self.to_dict()[key]
+
+
 TransportFactory = Callable[[], Awaitable[CoreTransport]]
+_IGNORED_RUN_EVENTS = frozenset(
+    {"thinking_delta", "retry", "compaction", "queue_update"}
+)
 
 
 async def default_transport_factory() -> CoreTransport:
@@ -67,7 +107,13 @@ async def default_transport_factory() -> CoreTransport:
 
 
 class AgentHost:
-    """Own conversation history, model/tool policy, and the Node Core lifecycle."""
+    """Own the display conversation, tool policy, and Node Core lifecycle.
+
+    The Core session is the sole authority for model context, persistence,
+    recovery, compaction, retries, and request history. Once a conversation
+    has an explicit Core session binding, the Host only records user-visible
+    display messages and audit/lifecycle data and never seeds model history.
+    """
 
     def __init__(
         self,
@@ -88,10 +134,18 @@ class AgentHost:
         approval: ToolApproval | None = None,
         catalog: Any | None = None,
         task_workspace: str | None = None,
+        coding_tools: bool = False,
+        action_observation_timeout_s: float | None = None,
+        action_observation_poll_interval_s: float | None = None,
     ) -> None:
         self.conversation = conversation
         self.store = store
         self.model = model
+        self.coding_tools = coding_tools
+        self._agent_working_dir = str(task_workspace or Path(store.root).parent)
+        self._agent_config_dir = str(Path(self._agent_working_dir) / ".paos-agent")
+        self._active_run_id: str | None = None
+        self._active_tool_task: asyncio.Task[None] | None = None
         if tool_policy is None:
             if skill_toolset is None and skill_tools is not None:
                 skill_toolset = SkillToolset(skill_tools)
@@ -106,6 +160,8 @@ class AgentHost:
                 catalog=catalog,
                 conversation_id=conversation.conversation_id,
                 task_workspace=task_workspace,
+                action_observation_timeout_s=action_observation_timeout_s,
+                action_observation_poll_interval_s=action_observation_poll_interval_s,
             )
         self.tool_policy = tool_policy
         self.toolset = tool_policy.toolset
@@ -135,6 +191,9 @@ class AgentHost:
         approval: ToolApproval | None = None,
         catalog: Any | None = None,
         task_workspace: str | None = None,
+        coding_tools: bool = False,
+        action_observation_timeout_s: float | None = None,
+        action_observation_poll_interval_s: float | None = None,
     ) -> AgentHost:
         """Load or create a conversation and discover its first read-only Query."""
         if active_runtime is not None and client is not None:
@@ -157,6 +216,8 @@ class AgentHost:
                 catalog=catalog,
                 conversation_id=conversation.conversation_id,
                 task_workspace=task_workspace,
+                action_observation_timeout_s=action_observation_timeout_s,
+                action_observation_poll_interval_s=action_observation_poll_interval_s,
             )
         host = cls(
             conversation,
@@ -173,6 +234,9 @@ class AgentHost:
             approval=approval,
             catalog=catalog,
             task_workspace=task_workspace,
+            coding_tools=coding_tools,
+            action_observation_timeout_s=action_observation_timeout_s,
+            action_observation_poll_interval_s=action_observation_poll_interval_s,
         )
         await host.start()
         return host
@@ -196,12 +260,12 @@ class AgentHost:
         return getattr(transport, "pid", None)
 
     async def start(self) -> None:
-        """Start the Core if needed and replay Host history into it."""
+        """Start the Core and bind the conversation to a Core-owned session."""
         await self._refresh_tools(allow_rebind=False)
         await self._ensure_core()
 
     async def restart_core(self) -> None:
-        """Drop the current Core and rebuild it from Host-owned history."""
+        """Drop the current Core and reopen the Core-owned session if bound."""
         await self._refresh_tools(allow_rebind=False)
         await self._drop_core()
         await self._ensure_core()
@@ -222,6 +286,7 @@ class AgentHost:
             self.conversation.append(message)
             self.store.save(self.conversation)
             transport = self._require_transport()
+            self._active_run_id = run_id
             await transport.send(
                 {
                     "type": "prompt",
@@ -230,9 +295,25 @@ class AgentHost:
                 }
             )
         except (AgentHostError, WorkerError, ProtocolError) as error:
+            self._active_run_id = None
             await self._drop_core()
             return RunResult(run_id, "failed", "", str(error))
 
+        try:
+            return await self._receive_run(transport, run_id, on_text=on_text)
+        finally:
+            self._active_run_id = None
+
+    async def _receive_run(
+        self,
+        transport: CoreTransport,
+        run_id: str,
+        *,
+        on_text: Callable[[str], None] | None = None,
+        allow_tool_calls: bool = True,
+        return_text: bool = True,
+    ) -> RunResult:
+        """Consume Core events for one run until it settles or the Core fails."""
         text_parts: list[str] = []
         last_assistant_text = ""
         try:
@@ -243,7 +324,7 @@ class AgentHost:
                     return RunResult(
                         run_id,
                         "failed",
-                        last_assistant_text,
+                        last_assistant_text if return_text else "",
                         "agent Core exited before the run settled; history is preserved "
                         "and the next prompt will restart it",
                     )
@@ -263,27 +344,51 @@ class AgentHost:
                         on_text(delta)
                     continue
 
-                if message_type == "message":
-                    assistant = incoming["message"]
-                    if assistant.get("stopReason") not in {"error", "aborted"}:
-                        self.tool_policy.observe_assistant_message()
-                        self.conversation.append(assistant)
-                        self.store.save(self.conversation)
-                        last_assistant_text = _assistant_text(assistant)
+                if message_type in _IGNORED_RUN_EVENTS:
                     continue
 
-                if message_type == "history_compacted":
-                    self.conversation.messages = incoming["messages"]
-                    self.store.save(self.conversation)
+                if message_type == "assistant_display":
+                    self._record_assistant_display(incoming)
+                    if incoming["stopReason"] not in {"error", "aborted"}:
+                        self.tool_policy.observe_assistant_message()
+                        last_assistant_text = incoming["text"]
                     continue
 
                 if message_type == "tool_call":
-                    await self._execute_tool_call(incoming)
+                    if not allow_tool_calls:
+                        raise ProtocolError(
+                            f"unexpected Core message during compaction: {message_type!r}"
+                        )
+                    await self._run_inflight_tool(
+                        self._execute_tool_call(incoming)
+                    )
+                    continue
+
+                if message_type == "local_tool_call":
+                    if not allow_tool_calls:
+                        raise ProtocolError("unexpected local tool call during compaction")
+                    await self._run_inflight_tool(
+                        self._handle_local_tool_call(transport, incoming)
+                    )
+                    continue
+
+                if message_type == "local_tool_result":
+                    self._record_local_tool_event(incoming)
                     continue
 
                 if message_type == "run_settled":
                     self._settle_event_status(incoming)
-                    final_text = last_assistant_text or "".join(text_parts)
+                    self._append_audit(
+                        "run_settled",
+                        run_id=run_id,
+                        status=incoming["status"],
+                        error=incoming.get("error"),
+                    )
+                    final_text = (
+                        last_assistant_text or "".join(text_parts)
+                        if return_text
+                        else ""
+                    )
                     return RunResult(
                         run_id,
                         incoming["status"],
@@ -292,23 +397,228 @@ class AgentHost:
                     )
 
                 if message_type == "error":
+                    self._append_audit(
+                        "core_error",
+                        message=str(incoming.get("message", "agent Core protocol error")),
+                    )
                     await self._drop_core()
                     return RunResult(
                         run_id,
                         "failed",
-                        last_assistant_text or "".join(text_parts),
+                        (last_assistant_text or "".join(text_parts))
+                        if return_text
+                        else "",
                         str(incoming.get("message", "agent Core protocol error")),
                     )
 
                 raise ProtocolError(f"unexpected Core message during a run: {message_type!r}")
         except (AgentHostError, WorkerError, ProtocolError) as error:
             await self._drop_core()
-            return RunResult(run_id, "failed", last_assistant_text, str(error))
+            return RunResult(
+                run_id,
+                "failed",
+                last_assistant_text if return_text else "",
+                str(error),
+            )
+
+    async def steer(self, text: str) -> bool:
+        """Queue a steering message on the active run."""
+        return await self._send_active_input("steer", text)
+
+    async def follow_up(self, text: str) -> bool:
+        """Queue a follow-up message on the active run."""
+        return await self._send_active_input("follow_up", text)
+
+    async def _send_active_input(self, message_type: str, text: str) -> bool:
+        if self._active_run_id is None or self._transport is None:
+            return False
+        payload = {
+            "type": message_type,
+            "run_id": self._active_run_id,
+            "message": user_message(text, timestamp=time.time()),
+        }
+        validate_steer_message(payload)
+        try:
+            await self._transport.send(payload)
+            return True
+        except (WorkerError, ProtocolError):
+            await self._drop_core()
+            return False
+
+    async def abort(self) -> bool:
+        """Abort the active model run without cancelling Forge tasks."""
+        if self._active_run_id is None or self._transport is None:
+            return False
+        # Interrupt bounded tool observation/approval promptly so _receive_run
+        # can consume the Core's aborted settlement. The remote Action/Session
+        # is deliberately left untouched; AgentTask durable state remains.
+        self._cancel_active_tool()
+        try:
+            await self._transport.send(
+                {"type": "abort", "run_id": self._active_run_id}
+            )
+            return True
+        except (WorkerError, ProtocolError):
+            await self._drop_core()
+            return False
+
+    async def compact(self, custom_instructions: str | None = None) -> RunResult:
+        """Run one manual compaction of the conversation context."""
+        if self._active_run_id is not None:
+            return RunResult(
+                "compact", "failed", "", "another run is active"
+            )
+        run_id = f"compact_{uuid.uuid4().hex}"
+        payload: dict[str, Any] = {"type": "compact", "run_id": run_id}
+        if custom_instructions:
+            payload["custom_instructions"] = custom_instructions
+        validate_compact_message(payload)
+        try:
+            await self._refresh_tools(allow_rebind=False)
+            await self._ensure_core()
+            await self._send_refresh()
+            transport = self._require_transport()
+            self._active_run_id = run_id
+            await transport.send(payload)
+        except (AgentHostError, WorkerError, ProtocolError) as error:
+            self._active_run_id = None
+            await self._drop_core()
+            return RunResult(run_id, "failed", "", str(error))
+        try:
+            return await self._receive_run(
+                transport,
+                run_id,
+                allow_tool_calls=False,
+                return_text=False,
+            )
         finally:
-            self._normalize_history_and_save()
+            self._active_run_id = None
+
+    async def export_core_session(
+        self,
+        *,
+        cursor: str | None = None,
+        max_entries: int | None = None,
+        max_bytes: int | None = None,
+    ) -> SessionExportPage:
+        """Read one bounded page of full Core-owned model history.
+
+        This is a read-only control request through the Node Core protocol. It
+        never reads Core session files directly, never writes Host display
+        history, and never refreshes or mutates the model context. Use
+        ``next_cursor`` to continue until it is ``None``.
+        """
+        if self._active_run_id is not None:
+            raise AgentHostError("another run is active")
+        await self._ensure_core()
+        binding = self.conversation.core_binding
+        if binding is None:
+            raise AgentHostError("conversation has no Core session binding")
+        request_id = f"export_{uuid.uuid4().hex}"
+        payload: dict[str, Any] = {
+            "type": "session_export",
+            "request_id": request_id,
+            "conversation_id": self.conversation_id,
+            "core_session_id": binding.core_session_id,
+        }
+        if cursor is not None:
+            payload["cursor"] = cursor
+        if max_entries is not None:
+            payload["max_entries"] = max_entries
+        if max_bytes is not None:
+            payload["max_bytes"] = max_bytes
+        validate_session_export_message(payload)
+        transport = self._require_transport()
+        try:
+            await transport.send(payload)
+        except (WorkerError, ProtocolError) as error:
+            await self._drop_core()
+            raise CoreUnavailableError(str(error)) from error
+        while True:
+            try:
+                incoming = await transport.receive()
+            except WorkerError as error:
+                await self._drop_core()
+                raise CoreUnavailableError(str(error)) from error
+            if incoming is None:
+                await self._drop_core()
+                raise CoreUnavailableError(
+                    "agent Core exited before session export completed"
+                )
+            try:
+                incoming = validate_core_message(incoming)
+            except ProtocolError as error:
+                await self._drop_core()
+                raise CoreUnavailableError(
+                    f"agent Core sent an invalid session export response: {error}"
+                ) from error
+            if incoming["type"] == "error":
+                message = str(
+                    incoming.get("message", "agent Core rejected session export")
+                )
+                await self._drop_core()
+                raise CoreUnavailableError(message)
+            if incoming["type"] != "session_export_result":
+                await self._drop_core()
+                raise CoreUnavailableError(
+                    "unexpected Core message during session export: "
+                    f"{incoming['type']!r}"
+                )
+            if incoming["request_id"] != request_id:
+                await self._drop_core()
+                raise CoreUnavailableError(
+                    "agent Core session export response has a different request_id"
+                )
+            if (
+                incoming["conversation_id"] != self.conversation_id
+                or incoming["core_session_id"] != binding.core_session_id
+            ):
+                await self._drop_core()
+                raise CoreUnavailableError(
+                    "agent Core session export identity mismatch: "
+                    f"conversation {self.conversation_id!r} / session "
+                    f"{binding.core_session_id!r} vs "
+                    f"{incoming['conversation_id']!r} / "
+                    f"{incoming['core_session_id']!r}"
+                )
+            return SessionExportPage(
+                conversation_id=incoming["conversation_id"],
+                core_session_id=incoming["core_session_id"],
+                messages=incoming["messages"],
+                next_cursor=incoming.get("next_cursor"),
+            )
+
+    async def export_session_history(
+        self,
+        *,
+        cursor: str | None = None,
+        max_entries: int | None = None,
+        max_bytes: int | None = None,
+    ) -> SessionExportPage:
+        """Alias for ``export_core_session``."""
+        return await self.export_core_session(
+            cursor=cursor,
+            max_entries=max_entries,
+            max_bytes=max_bytes,
+        )
+
+    async def session_export(
+        self,
+        *,
+        cursor: str | None = None,
+        max_entries: int | None = None,
+        max_bytes: int | None = None,
+    ) -> SessionExportPage:
+        """Alias for ``export_core_session``."""
+        return await self.export_core_session(
+            cursor=cursor,
+            max_entries=max_entries,
+            max_bytes=max_bytes,
+        )
 
     async def close(self) -> None:
         """Close the Core and the Host-side Forge client."""
+        self._cancel_active_tool()
         transport = self._transport
         self._transport = None
         if transport is not None:
@@ -322,28 +632,37 @@ class AgentHost:
     async def _ensure_core(self) -> None:
         if self._transport is not None:
             return
-        self._normalize_history_and_save()
+        migration = self._pending_migration()
         transport = await self._transport_factory()
         try:
             ready = await transport.receive()
             if ready is None:
                 raise CoreUnavailableError("agent Core exited before sending ready")
-            ready = validate_core_message(ready)
+            try:
+                ready = validate_core_message(ready)
+            except ProtocolError as error:
+                raise CoreUnavailableError(
+                    f"incompatible agent Core protocol: {error}"
+                ) from error
             if ready["type"] != "ready":
                 raise CoreUnavailableError(
                     f"agent Core sent {ready['type']!r} instead of ready"
                 )
-            await transport.send(self._open_message())
+            open_message = self._open_message(migration=migration)
+            validate_open_message(open_message)
+            await transport.send(open_message)
             while True:
                 response = await transport.receive()
                 if response is None:
                     raise CoreUnavailableError("agent Core exited during open")
-                response = validate_core_message(response)
+                try:
+                    response = validate_core_message(response)
+                except ProtocolError as error:
+                    raise CoreUnavailableError(
+                        f"agent Core sent an invalid message during open: {error}"
+                    ) from error
                 if response["type"] == "opened":
-                    if response["conversation_id"] != self.conversation_id:
-                        raise CoreUnavailableError(
-                            "agent Core opened a different conversation"
-                        )
+                    self._bind_core_session(response, migration=migration)
                     break
                 if response["type"] == "error":
                     raise CoreUnavailableError(
@@ -357,15 +676,129 @@ class AgentHost:
             raise
         self._transport = transport
 
-    def _open_message(self) -> dict[str, Any]:
+    def _pending_migration(self) -> dict[str, Any] | None:
+        if self.conversation.core_binding is not None:
+            return None
+        if not self.conversation.messages:
+            return None
+        return {
+            "source": MIGRATION_SOURCE_HOST_CONVERSATION,
+            "version": MIGRATION_VERSION,
+            "history": normalize_history_for_model(self.conversation.messages),
+        }
+
+    def _bind_core_session(
+        self,
+        opened: dict[str, Any],
+        *,
+        migration: dict[str, Any] | None,
+    ) -> None:
+        if opened["conversation_id"] != self.conversation_id:
+            raise CoreUnavailableError("agent Core opened a different conversation")
+        core_session_id = opened["core_session_id"]
+        source = opened["session_source"]
+        existing = self.conversation.core_binding
+        if existing is not None:
+            if source != "existing" or core_session_id != existing.core_session_id:
+                raise CoreUnavailableError(
+                    "agent Core session identity mismatch: Host binding "
+                    f"{existing.core_session_id!r} vs Core "
+                    f"{core_session_id!r} ({source})"
+                )
+            return
+        if migration is not None:
+            if source == "migrated":
+                marker = opened.get("migration")
+                if (
+                    not isinstance(marker, dict)
+                    or marker.get("source") != migration["source"]
+                    or marker.get("version") != migration["version"]
+                ):
+                    raise CoreUnavailableError(
+                        "agent Core did not confirm the Host migration marker"
+                    )
+                binding = CoreSessionBinding(
+                    core_session_id=core_session_id,
+                    migration={
+                        "source": migration["source"],
+                        "version": migration["version"],
+                        "lossless": False,
+                        "migrated_at": time.time(),
+                    },
+                )
+            elif source == "existing":
+                # Core already had a usable session and is authoritative; keep
+                # the Host display record without overwriting Core history.
+                binding = CoreSessionBinding(core_session_id=core_session_id)
+            else:
+                raise CoreUnavailableError(
+                    "agent Core did not migrate legacy Host history; refusing to "
+                    f"start with source {source!r}"
+                )
+        else:
+            if source == "migrated":
+                raise CoreUnavailableError(
+                    "agent Core reported an unexpected migration without a Host migration payload"
+                )
+            if source not in {"existing", "created"}:
+                raise CoreUnavailableError(
+                    f"agent Core opened an unsupported session source: {source!r}"
+                )
+            binding = CoreSessionBinding(core_session_id=core_session_id)
+        self.conversation.core_binding = binding
+        self.conversation.updated_at = time.time()
+        self.store.save(self.conversation)
+        self._append_audit(
+            "core_session",
+            core_session_id=binding.core_session_id,
+            session_source=source,
+            migration=binding.migration,
+        )
+
+    def _open_message(
+        self,
+        *,
+        migration: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        binding = self.conversation.core_binding
         return build_open_message(
             conversation_id=self.conversation_id,
             system_prompt=self.system_prompt,
             system_context=self._context_text(),
-            messages=self.conversation.messages,
             tools=self.tool_policy.declarations,
             model=self.model,
+            core_session_id=binding.core_session_id if binding else None,
+            migration=migration if binding is None else None,
+            cwd=self._agent_working_dir,
+            agent_dir=self._agent_config_dir,
+            coding_tools=self.coding_tools,
         )
+
+    def _cancel_active_tool(self) -> None:
+        task = self._active_tool_task
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _run_inflight_tool(self, operation: Coroutine[Any, Any, None]) -> None:
+        """Run one Host tool operation as a cancellable task during receive.
+
+        Awaiting the operation directly inside _receive_run would keep the
+        receive loop from observing the Core's settlement after abort().
+        """
+        task = asyncio.create_task(operation)
+        self._active_tool_task = task
+        try:
+            await task
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if task.cancelled() and (current is None or current.cancelling() == 0):
+                # abort()/close() interrupted this operation; the Core settles
+                # the aborted run without needing the stale tool_result.
+                return
+            raise
+        finally:
+            if self._active_tool_task is task:
+                self._active_tool_task = None
 
     async def _execute_tool_call(self, message: dict[str, Any]) -> None:
         tool_call_id = message["tool_call_id"]
@@ -373,6 +806,13 @@ class AgentHost:
         arguments = message.get("arguments", {})
         caller_id = (
             f"paos:agent:{self.conversation_id}:{message['run_id']}:{tool_call_id}"
+        )
+        self._append_audit(
+            "tool_call",
+            run_id=message["run_id"],
+            tool_call_id=tool_call_id,
+            tool_name=name,
+            arguments=arguments,
         )
         result = await self.tool_policy.execute(
             name,
@@ -382,6 +822,15 @@ class AgentHost:
         runtime_changed = bool(
             isinstance(result.details, dict)
             and result.details.get("runtime_changed")
+        )
+        self._append_audit(
+            "tool_result",
+            run_id=message["run_id"],
+            tool_call_id=tool_call_id,
+            tool_name=name,
+            is_error=result.is_error,
+            content=result.content,
+            details=result.details,
         )
 
         canonical = tool_result_message(
@@ -413,6 +862,127 @@ class AgentHost:
             wire["details"] = result.details
         await transport.send(wire)
 
+    async def _handle_local_tool_call(
+        self, transport: CoreTransport, message: dict[str, Any]
+    ) -> None:
+        arguments = message["arguments"]
+        decision = (
+            await self.tool_policy.approve_local_tool(message["name"], arguments)
+            if message["mutating"]
+            else None
+        )
+        approved = decision is None or decision.approved
+        self._append_local_tool_audit(
+            message["tool_call_id"],
+            message["name"],
+            arguments,
+            phase="authorized" if approved else "denied",
+            approved=approved,
+            approved_by=decision.approved_by if decision else "host_policy",
+            reason=decision.reason if decision else None,
+        )
+        response = {
+            "type": "local_tool_authorization",
+            "run_id": message["run_id"],
+            "tool_call_id": message["tool_call_id"],
+            "approved": approved,
+            "approved_by": decision.approved_by if decision else "host_policy",
+            **({"reason": decision.reason} if decision and decision.reason else {}),
+        }
+        validate_local_tool_authorization(response)
+        await transport.send(response)
+
+    def _record_local_tool_event(self, message: dict[str, Any]) -> None:
+        self._append_local_tool_audit(
+            message["tool_call_id"],
+            message["name"],
+            message["arguments"],
+            phase="completed",
+            is_error=message["is_error"],
+            result=message["content"],
+            approved_by=message.get("approved_by"),
+        )
+
+    def _record_assistant_display(self, message: dict[str, Any]) -> None:
+        """Persist a lightweight assistant projection and its usage/error audit."""
+        text = message["text"]
+        stop_reason = message["stopReason"]
+        tool_calls = message.get("toolCalls", [])
+        self._append_audit(
+            "assistant_lifecycle",
+            run_id=message["run_id"],
+            stop_reason=stop_reason,
+            text_length=len(text),
+            tool_call_count=len(tool_calls),
+            usage=message.get("usage"),
+            error=message.get("errorMessage"),
+        )
+        if stop_reason in {"error", "aborted"}:
+            return
+        content: list[dict[str, Any]] = []
+        if text:
+            content.append({"type": "text", "text": text})
+        for call in tool_calls:
+            content.append(
+                {
+                    "type": "toolCall",
+                    "id": call["id"],
+                    "name": call["name"],
+                    "arguments": call["arguments"],
+                }
+            )
+        if not content:
+            return
+        display = {
+            "role": "assistant",
+            "content": content,
+            "stopReason": stop_reason,
+            "timestamp": message["timestamp"],
+        }
+        if message.get("usage") is not None:
+            display["usage"] = message["usage"]
+        if message.get("errorMessage") is not None:
+            display["errorMessage"] = message["errorMessage"]
+        self.conversation.append(display)
+        self.store.save(self.conversation)
+
+    def _append_audit(self, event: str, **fields: Any) -> None:
+        audit_path = self.store.root / f"{self.conversation_id}.audit.jsonl"
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        record = {
+            "timestamp": time.time(),
+            "conversation_id": self.conversation_id,
+            "event": event,
+            **fields,
+        }
+        with audit_path.open("a", encoding="utf-8") as audit:
+            audit.write(json.dumps(record, ensure_ascii=False, sort_keys=True, default=str))
+            audit.write("\n")
+
+    def _append_local_tool_audit(
+        self,
+        tool_call_id: str,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        phase: str,
+        **details: Any,
+    ) -> None:
+        audit_path = self.store.root / f"{self.conversation_id}.coding-tools.jsonl"
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        record = {
+            "timestamp": time.time(),
+            "conversation_id": self.conversation_id,
+            "tool_call_id": tool_call_id,
+            "tool_name": name,
+            "phase": phase,
+            "arguments": arguments,
+            **details,
+        }
+        with audit_path.open("a", encoding="utf-8") as audit:
+            audit.write(json.dumps(record, ensure_ascii=False, sort_keys=True, default=str))
+            audit.write("\n")
+
     async def _refresh_tools(self, *, allow_rebind: bool) -> None:
         try:
             await self.tool_policy.refresh(allow_rebind=allow_rebind)
@@ -440,12 +1010,6 @@ class AgentHost:
             )
         return context
 
-    def _normalize_history_and_save(self) -> None:
-        normalized = normalize_history_for_model(self.conversation.messages)
-        if normalized != self.conversation.messages:
-            self.conversation.messages = normalized
-            self.store.save(self.conversation)
-
     def _require_transport(self) -> CoreTransport:
         if self._transport is None:
             raise CoreUnavailableError("agent Core is not running")
@@ -462,20 +1026,13 @@ class AgentHost:
             raise ProtocolError(f"invalid run status: {message['status']!r}")
 
 
-def _assistant_text(message: dict[str, Any]) -> str:
-    return "".join(
-        block.get("text", "")
-        for block in message.get("content", [])
-        if isinstance(block, dict) and block.get("type") == "text"
-    )
-
-
 __all__ = [
     "AgentHost",
     "AgentHostError",
     "AgentToolset",
     "CoreUnavailableError",
     "RunResult",
+    "SessionExportPage",
     "RuntimeBinding",
     "RuntimeProvider",
     "ToolApproval",

@@ -9,7 +9,12 @@ import shutil
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from PhyAgentOS.agent_host.protocol import ProtocolError, decode_message, encode_message
+from PhyAgentOS.agent_host.protocol import (
+    MAX_PROTOCOL_LINE_BYTES,
+    ProtocolError,
+    decode_message,
+    encode_message,
+)
 
 
 class WorkerError(RuntimeError):
@@ -57,10 +62,24 @@ def default_worker_command() -> list[str]:
 
 
 class SubprocessCoreTransport:
-    """A long-lived Node child process exchanging one JSON object per line."""
+    """A long-lived Node child process exchanging one JSON object per line.
 
-    def __init__(self, process: asyncio.subprocess.Process) -> None:
+    Lines are bounded explicitly in both directions (``MAX_PROTOCOL_LINE_BYTES``
+    by default) instead of inheriting asyncio's 64 KiB StreamReader default.
+    An over-limit line raises ``WorkerError`` with the byte count and limit;
+    it is never truncated or silently split into later protocol events.
+    """
+
+    def __init__(
+        self,
+        process: asyncio.subprocess.Process,
+        *,
+        max_line_bytes: int = MAX_PROTOCOL_LINE_BYTES,
+    ) -> None:
+        if max_line_bytes < 1:
+            raise ValueError("max_line_bytes must be positive")
         self._process = process
+        self._max_line_bytes = max_line_bytes
         self._send_lock = asyncio.Lock()
         self._closed = False
 
@@ -79,13 +98,18 @@ class SubprocessCoreTransport:
         *,
         cwd: Path | None = None,
         env: dict[str, str] | None = None,
+        max_line_bytes: int = MAX_PROTOCOL_LINE_BYTES,
     ) -> SubprocessCoreTransport:
         if not command:
             raise WorkerStartError("agent Core command is empty")
+        if max_line_bytes < 1:
+            raise ValueError("max_line_bytes must be positive")
         environment = dict(os.environ)
         if env is not None:
             environment.update(env)
         try:
+            # Keep one byte of headroom so readline() can report an exact
+            # over-limit line through our byte check before hitting the reader.
             process = await asyncio.create_subprocess_exec(
                 *command,
                 stdin=asyncio.subprocess.PIPE,
@@ -93,17 +117,23 @@ class SubprocessCoreTransport:
                 stderr=None,
                 cwd=str(cwd) if cwd is not None else None,
                 env=environment,
+                limit=max_line_bytes + 1,
             )
         except (FileNotFoundError, PermissionError, OSError) as error:
             raise WorkerStartError(
                 f"cannot start agent Core command {command[0]!r}: {error}"
             ) from error
-        return cls(process)
+        return cls(process, max_line_bytes=max_line_bytes)
 
     async def send(self, message: dict) -> None:
         if self._closed or self._process.stdin is None:
             raise WorkerError("agent Core transport is closed")
-        line = encode_message(message)
+        try:
+            line = encode_message(message, max_bytes=self._max_line_bytes)
+        except ProtocolError as error:
+            raise WorkerError(
+                f"agent Core protocol send rejected: {error}"
+            ) from error
         async with self._send_lock:
             try:
                 self._process.stdin.write(line)
@@ -116,12 +146,22 @@ class SubprocessCoreTransport:
             raise WorkerError("agent Core has no stdout pipe")
         try:
             line = await self._process.stdout.readline()
+        except (asyncio.LimitOverrunError, ValueError) as error:
+            raise WorkerError(
+                "agent Core protocol line exceeds the explicit "
+                f"{self._max_line_bytes}-byte limit; refusing to truncate it"
+            ) from error
         except (ConnectionResetError, asyncio.IncompleteReadError) as error:
             raise WorkerError("agent Core stdout failed") from error
         if not line:
             return None
+        if len(line) > self._max_line_bytes:
+            raise WorkerError(
+                f"agent Core protocol line is {len(line)} bytes, exceeding the "
+                f"explicit {self._max_line_bytes}-byte limit; refusing to truncate it"
+            )
         try:
-            return decode_message(line)
+            return decode_message(line, max_bytes=self._max_line_bytes)
         except ProtocolError as error:
             raise WorkerError(f"agent Core wrote an invalid protocol line: {error}") from error
 

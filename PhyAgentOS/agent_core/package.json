@@ -3,7 +3,7 @@
 	"version": "0.1.0",
 	"private": true,
 	"type": "module",
-	"description": "PAOS Host adapter around the vendored pi Agent loop.",
+	"description": "PAOS Host adapter around the built-in agent runtime.",
 	"engines": {
 		"node": ">=22.19.0"
 	},
@@ -16,6 +16,9 @@
 		}
 	},
 	"dependencies": {
+		"@earendil-works/pi-agent-core": "1.6.0",
+		"@earendil-works/pi-ai": "1.6.0",
+		"@earendil-works/pi-coding-agent": "1.6.0",
 		"@paos/agent-model": "0.1.0"
 	},
 	"scripts": {

@@ -11,9 +11,14 @@ from PhyAgentOS.agent_host.forge_context import (
     build_forge_skill_context,
 )
 from PhyAgentOS.agent_host.history import (
+    CONVERSATION_VERSION,
+    CORE_BINDING_VERSION,
+    MIGRATION_SOURCE_HOST_CONVERSATION,
+    MIGRATION_VERSION,
     Conversation,
     ConversationNotFoundError,
     ConversationStore,
+    CoreSessionBinding,
     HistoryError,
 )
 from PhyAgentOS.agent_host.host import (
@@ -22,13 +27,23 @@ from PhyAgentOS.agent_host.host import (
     CoreUnavailableError,
     RunResult,
     RuntimeBinding,
+    SessionExportPage,
 )
 from PhyAgentOS.agent_host.image_tool import (
     IMAGE_TOOL_NAME,
     execute_image_tool,
     image_tool_declaration,
 )
-from PhyAgentOS.agent_host.protocol import PROTOCOL_VERSION, ProtocolError
+from PhyAgentOS.agent_host.protocol import (
+    DEFAULT_SESSION_EXPORT_MAX_BYTES,
+    DEFAULT_SESSION_EXPORT_MAX_ENTRIES,
+    MAX_PROTOCOL_LINE_BYTES,
+    MAX_SESSION_EXPORT_MAX_BYTES,
+    MAX_SESSION_EXPORT_MAX_ENTRIES,
+    PROTOCOL_VERSION,
+    ProtocolError,
+    validate_session_export_message,
+)
 from PhyAgentOS.agent_host.skill_tools import SkillToolset, load_skill_agent_tools
 from PhyAgentOS.agent_host.tool_policy import (
     AgentToolset,
@@ -51,20 +66,31 @@ __all__ = [
     "AgentToolset",
     "ApprovalDecision",
     "ApprovalRequest",
+    "CONVERSATION_VERSION",
+    "CORE_BINDING_VERSION",
     "Conversation",
     "ConversationNotFoundError",
     "ConversationStore",
+    "CoreSessionBinding",
     "CoreTransport",
     "CoreUnavailableError",
+    "DEFAULT_SESSION_EXPORT_MAX_BYTES",
+    "DEFAULT_SESSION_EXPORT_MAX_ENTRIES",
     "DEFAULT_SYSTEM_PROMPT",
     "ForgeSkillContext",
     "HistoryError",
     "IMAGE_TOOL_NAME",
+    "MAX_PROTOCOL_LINE_BYTES",
+    "MAX_SESSION_EXPORT_MAX_BYTES",
+    "MAX_SESSION_EXPORT_MAX_ENTRIES",
+    "MIGRATION_SOURCE_HOST_CONVERSATION",
+    "MIGRATION_VERSION",
     "ModelConfig",
     "PROTOCOL_VERSION",
     "ProtocolError",
     "RunResult",
     "RuntimeBinding",
+    "SessionExportPage",
     "SkillToolset",
     "SubprocessCoreTransport",
     "ToolApproval",
@@ -78,4 +104,5 @@ __all__ = [
     "load_skill_agent_tools",
     "normalize_model_input_modalities",
     "resolve_model_input_modalities",
+    "validate_session_export_message",
 ]

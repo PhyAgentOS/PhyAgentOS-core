@@ -42,6 +42,8 @@ class AgentModelConfig(Base):
     context_window: int | None = None
     reserve_tokens: int | None = None
     keep_recent_tokens: int | None = None
+    reasoning: bool | None = None
+    thinking_level: str | None = None
     input: list[str] | None = None
 
     @field_validator("provider", "model", "base_url")
@@ -71,6 +73,16 @@ class AgentModelConfig(Base):
             )
         return self
 
+    @field_validator("thinking_level")
+    @classmethod
+    def validate_thinking_level(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip().lower()
+        if not normalized:
+            raise ValueError("agentHost.model.thinkingLevel must not be empty")
+        return normalized
+
     @field_validator("input")
     @classmethod
     def validate_input_modalities(cls, value: list[str] | None) -> list[str] | None:
@@ -93,6 +105,7 @@ class AgentConfig(Base):
 
     system_prompt: str | None = None
     conversation_dir: str | None = None
+    coding_tools: bool = False
     model: AgentModelConfig = Field(default_factory=AgentModelConfig)
 
     @model_validator(mode="before")

@@ -9,7 +9,15 @@
 	},
 	"workspaces": [
 		"agent_core",
-		"agent_model"
+		"agent_model",
+		"agent/packages/schema",
+		"agent/packages/telemetry",
+		"agent/packages/ai",
+		"agent/packages/agent",
+		"agent/packages/tui",
+		"agent/packages/mcp",
+		"agent/packages/codemode",
+		"agent/packages/coding-agent"
 	],
 	"devDependencies": {
 		"@types/node": "22.19.19",
@@ -17,6 +25,15 @@
 		"typescript": "7.0.2"
 	},
 	"scripts": {
+		"build:runtime:schema": "npm run build -w @earendil-works/pi-schema",
+		"build:runtime:telemetry": "npm run build -w @earendil-works/pi-telemetry",
+		"build:runtime:ai": "npm run build:offline -w @earendil-works/pi-ai",
+		"build:runtime:agent": "npm run build -w @earendil-works/pi-agent-core",
+		"build:runtime:tui": "npm run build -w @earendil-works/pi-tui",
+		"build:runtime:mcp": "npm run build -w @earendil-works/pi-mcp",
+		"build:runtime:codemode": "npm run build -w @earendil-works/pi-codemode",
+		"build:runtime:coding-agent": "npm run build:unbundled -w @earendil-works/pi-coding-agent",
+		"build:agent-runtime": "npm run build:runtime:schema && npm run build:runtime:telemetry && npm run build:runtime:ai && npm run build:runtime:agent && npm run build:runtime:tui && npm run build:runtime:mcp && npm run build:runtime:codemode && npm run build:runtime:coding-agent",
 		"build:model": "npm run build -w @paos/agent-model",
 		"build:core": "npm run build -w @paos/agent-core",
 		"bundle": "npm run bundle -w @paos/agent-core",

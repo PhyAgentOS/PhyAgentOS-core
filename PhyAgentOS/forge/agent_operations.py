@@ -8,6 +8,7 @@ does not let a model call an Action or Session without a frozen task binding.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 from dataclasses import dataclass
@@ -36,6 +37,13 @@ from PhyAgentOS.forge.tool_client import (
     ForgeToolAPIError,
     ForgeToolAPITimeoutError,
 )
+
+# Host-side bounded observation after an Action is admitted. This is separate
+# from the Gateway ``timeout_ms`` invoke hint forwarded on the POST: exhausting
+# this observation window returns pending evidence and never cancels or
+# re-dispatches the Action.
+DEFAULT_ACTION_OBSERVATION_TIMEOUT_S = 2.0
+DEFAULT_ACTION_OBSERVATION_POLL_INTERVAL_S = 0.2
 
 
 @dataclass(frozen=True)
@@ -97,6 +105,8 @@ class ForgeAgentOperations:
         origin_session_key: str | None = None,
         allow_unowned_tasks: bool = False,
         approval: ApprovalHandler | None = None,
+        action_observation_timeout_s: float | None = None,
+        action_observation_poll_interval_s: float | None = None,
     ) -> None:
         self.coordinator = coordinator
         self.runtime = runtime if runtime is not None else coordinator.runtime
@@ -105,6 +115,22 @@ class ForgeAgentOperations:
         self.origin_session_key = origin_session_key
         self.allow_unowned_tasks = allow_unowned_tasks
         self.approval = approval
+        timeout_s = (
+            DEFAULT_ACTION_OBSERVATION_TIMEOUT_S
+            if action_observation_timeout_s is None
+            else float(action_observation_timeout_s)
+        )
+        poll_interval_s = (
+            DEFAULT_ACTION_OBSERVATION_POLL_INTERVAL_S
+            if action_observation_poll_interval_s is None
+            else float(action_observation_poll_interval_s)
+        )
+        if isinstance(action_observation_timeout_s, bool) or timeout_s < 0:
+            raise ValueError("action_observation_timeout_s must be non-negative")
+        if isinstance(action_observation_poll_interval_s, bool) or poll_interval_s <= 0:
+            raise ValueError("action_observation_poll_interval_s must be positive")
+        self.action_observation_timeout_s = timeout_s
+        self.action_observation_poll_interval_s = poll_interval_s
         ids = (
             binding.tool_ids
             if binding is not None
@@ -153,7 +179,10 @@ class ForgeAgentOperations:
             "forge_task_finalize reports tool-execution outcome only: no semantic "
             "verifier is configured, so it is not proof that the user's goal was "
             "achieved. Action acceptance, cancellation acceptance, and timeouts are "
-            f"not completion or proof that motion stopped. {approval}"
+            "not completion or proof that motion stopped. Action start performs a "
+            "bounded asynchronous observation after admission and returns terminal "
+            "evidence directly when it becomes available; otherwise it returns "
+            f"pending evidence with the invocation_id. {approval}"
         )
 
     def get(self, model_name: str) -> ForgeOperationTool | None:
@@ -488,32 +517,82 @@ class ForgeAgentOperations:
             timeout_ms=timeout_ms,
             host_caller_id=caller_id,
         )
-        record = _latest_record(
-            self.coordinator,
-            task_id,
-            tool_id=tool_id,
-            semantics="action",
-        )
         invocation_id = data_value(response, "invocation_id")
         attempt_id = data_value(response, "attempt_id")
-        return _result(
-            (
-                f"Forge Action {tool_id} was accepted by the Gateway for AgentTask "
-                f"{task_id} (invocation_id={invocation_id}). Admission is not completion "
-                "and not task success. Poll forge_tool_action_status or "
-                "forge_tool_action_result; do not start an identical action."
-            ),
-            is_error=False,
+        record = self.coordinator.require_action_invocation(task_id, invocation_id)
+        return await self._observe_started_action(
             task_id=task_id,
             tool_id=tool_id,
-            semantics="action",
-            status="accepted",
-            terminal=False,
-            remote_state="accepted",
             invocation_id=invocation_id,
             attempt_id=attempt_id,
-            response=response,
-            execution=record,
+            accepted_response=response,
+            record=record,
+        )
+
+    async def _observe_started_action(
+        self,
+        *,
+        task_id: str,
+        tool_id: str,
+        invocation_id: str,
+        attempt_id: Any,
+        accepted_response: dict[str, Any],
+        record: ToolExecutionRecord,
+    ) -> ForgeToolResult:
+        """Observe an admitted Action for a bounded window and return evidence."""
+        timeout_s = self.action_observation_timeout_s
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
+        deadline = started_at + timeout_s
+        latest_response: dict[str, Any] | None = None
+        observation_error: dict[str, Any] | None = None
+        if timeout_s > 0:
+            while True:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                try:
+                    latest_response = await asyncio.wait_for(
+                        self.coordinator.read_action(task_id, invocation_id),
+                        timeout=remaining,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except asyncio.TimeoutError:
+                    break
+                except Exception as exc:  # noqa: BLE001 - admission is already durable
+                    observation_error = {
+                        "type": type(exc).__name__,
+                        "message": str(exc),
+                    }
+                    break
+                record = self.coordinator.require_action_invocation(
+                    task_id, invocation_id
+                )
+                if record.terminal:
+                    return _terminal_action_result(
+                        task_id=task_id,
+                        tool_id=tool_id,
+                        invocation_id=invocation_id,
+                        attempt_id=attempt_id,
+                        response=latest_response,
+                        record=record,
+                    )
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(
+                    min(self.action_observation_poll_interval_s, remaining)
+                )
+        return _pending_action_result(
+            task_id=task_id,
+            tool_id=tool_id,
+            invocation_id=invocation_id,
+            attempt_id=attempt_id,
+            response=latest_response or accepted_response,
+            record=record,
+            waited_seconds=max(0.0, loop.time() - started_at),
+            observation_error=observation_error,
         )
 
     async def _op_tool_action_status(
@@ -781,6 +860,8 @@ def build_forge_agent_operations(
     origin_session_key: str | None = None,
     allow_unowned_tasks: bool = False,
     approval: ApprovalHandler | None = None,
+    action_observation_timeout_s: float | None = None,
+    action_observation_poll_interval_s: float | None = None,
 ) -> ForgeAgentOperations:
     """Build the one task-bound Forge toolset for a conversation.
 
@@ -831,6 +912,8 @@ def build_forge_agent_operations(
         origin_session_key=origin_session_key,
         allow_unowned_tasks=allow_unowned_tasks,
         approval=approval,
+        action_observation_timeout_s=action_observation_timeout_s,
+        action_observation_poll_interval_s=action_observation_poll_interval_s,
     )
 
 
@@ -891,8 +974,11 @@ def _build_tools(
             name="forge_tool_start_action",
             description=(
                 "Start a task-bound Forge Action. The Host must approve outside the "
-                "model first; model arguments cannot authorize. Acceptance is not "
-                "completion or task success. " + invoke_description
+                "model first; model arguments cannot authorize. After admission the "
+                "Host performs bounded asynchronous observation and returns terminal "
+                "evidence directly when available; if still pending it returns the "
+                "accepted/pending status and invocation_id to poll. Admission and "
+                "pending are not completion or task success. " + invoke_description
             ),
             parameters=_invoke_schema(include_timeout=True),
             operation="tool_start_action",
@@ -1033,6 +1119,117 @@ def _read_result(
         response=response,
         execution=record.model_dump(mode="json"),
     )
+
+
+def _terminal_action_result(
+    *,
+    task_id: str,
+    tool_id: str,
+    invocation_id: str,
+    attempt_id: Any,
+    response: dict[str, Any],
+    record: ToolExecutionRecord,
+) -> ForgeToolResult:
+    status = record.status
+    if status == "succeeded":
+        text = (
+            f"Forge Action {tool_id} for AgentTask {task_id} succeeded "
+            f"(invocation_id={invocation_id}). Bounded observation returned terminal "
+            "execution evidence directly; this is not semantic task success."
+        )
+    elif status == "failed":
+        text = (
+            f"Forge Action {tool_id} for AgentTask {task_id} failed "
+            f"(invocation_id={invocation_id}). Bounded observation returned terminal "
+            "execution evidence directly; this is not semantic task success."
+        )
+    elif status == "unknown":
+        text = (
+            f"Forge Action {tool_id} for AgentTask {task_id} has unknown remote state "
+            f"(invocation_id={invocation_id}). It may still be executing; do not resend "
+            "it. Reconcile or continue polling the same invocation."
+        )
+    elif status == "cancelled":
+        text = (
+            f"Forge Action {tool_id} for AgentTask {task_id} was cancelled "
+            f"(invocation_id={invocation_id}); cancellation is not success."
+        )
+    elif status == "stopped":
+        text = (
+            f"Forge Action {tool_id} for AgentTask {task_id} is stopped "
+            f"(invocation_id={invocation_id})."
+        )
+    else:
+        text = (
+            f"Forge Action {tool_id} for AgentTask {task_id} is {status} "
+            f"(invocation_id={invocation_id})."
+        )
+    text += f"\n{_json(response)}"
+    return _result(
+        text,
+        is_error=status in {"failed", "unknown"},
+        task_id=task_id,
+        tool_id=tool_id,
+        semantics="action",
+        invocation_id=invocation_id,
+        attempt_id=attempt_id,
+        status=status,
+        terminal=record.terminal,
+        remote_state=status,
+        task_success_implied=False,
+        response=response,
+        execution=record.model_dump(mode="json"),
+    )
+
+
+def _pending_action_result(
+    *,
+    task_id: str,
+    tool_id: str,
+    invocation_id: str,
+    attempt_id: Any,
+    response: dict[str, Any],
+    record: ToolExecutionRecord,
+    waited_seconds: float,
+    observation_error: dict[str, Any] | None,
+) -> ForgeToolResult:
+    status = record.status
+    if observation_error is not None:
+        observation_note = (
+            "Bounded observation could not read the Action's latest status "
+            f"({observation_error['type']}: {observation_error['message']}); the "
+            "Action may still be executing. "
+        )
+    else:
+        observation_note = (
+            f"Bounded observation ended after {waited_seconds:.2f}s while the Action "
+            f"was still {status}. "
+        )
+    text = (
+        f"Forge Action {tool_id} was accepted by the Gateway for AgentTask {task_id} "
+        f"(invocation_id={invocation_id}). Admission is not completion and not task "
+        f"success. {observation_note}Poll forge_tool_action_status or "
+        "forge_tool_action_result with the same invocation_id; do not start an "
+        "identical action."
+    )
+    text += f"\n{_json(response)}"
+    details: dict[str, Any] = {
+        "task_id": task_id,
+        "tool_id": tool_id,
+        "semantics": "action",
+        "status": status,
+        "terminal": False,
+        "remote_state": status,
+        "invocation_id": invocation_id,
+        "attempt_id": attempt_id,
+        "task_success_implied": False,
+        "response": response,
+        "execution": record.model_dump(mode="json"),
+        "waited_seconds": waited_seconds,
+    }
+    if observation_error is not None:
+        details["observation_error"] = observation_error
+    return _result(text, is_error=False, **details)
 
 
 def _error_result(
@@ -1250,6 +1447,8 @@ def _session_start_schema() -> dict[str, Any]:
 
 __all__ = [
     "ApprovalHandler",
+    "DEFAULT_ACTION_OBSERVATION_POLL_INTERVAL_S",
+    "DEFAULT_ACTION_OBSERVATION_TIMEOUT_S",
     "ForgeAgentOperations",
     "ForgeApprovalDeniedError",
     "ForgeApprovalRequiredError",

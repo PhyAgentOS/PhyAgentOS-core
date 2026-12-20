@@ -15,7 +15,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
-from PhyAgentOS.agent_host import AgentHost, ConversationStore, ModelConfig
+from PhyAgentOS.agent_host import (
+    PROTOCOL_VERSION,
+    AgentHost,
+    ConversationStore,
+    ModelConfig,
+)
 from PhyAgentOS.agent_host.worker import SubprocessCoreTransport
 from PhyAgentOS.forge.tool_client import ForgeToolClient
 
@@ -403,14 +408,278 @@ async def test_real_core_compacts_old_history_and_persists_summary(tmp_path: Pat
     assert result.text == "final answer"
     saved = store.load("compact-e2e")
     assert [message["role"] for message in saved.messages] == [
-        "compactionSummary",
+        "user",
+        "assistant",
         "user",
         "user",
         "assistant",
     ]
-    assert saved.messages[0]["summary"] == "summary text"
-    assert isinstance(saved.messages[0]["tokensBefore"], (int, float))
-    assert old_text not in json.dumps(saved.messages)
-    assert saved.messages[1]["content"][0]["text"] == "recent note"
-    assert saved.messages[2]["content"][0]["text"] == "next"
+    assert not any(message["role"] == "compactionSummary" for message in saved.messages)
+    assert saved.messages[0]["content"][0]["text"] == old_text
+    assert saved.messages[2]["content"][0]["text"] == "recent note"
+    assert saved.messages[3]["content"][0]["text"] == "next"
     assert saved.messages[-1]["content"][0]["text"] == "final answer"
+    assert saved.core_binding is not None
+    assert saved.core_binding.migration is not None
+    assert saved.core_binding.migration["source"] == "host_conversation_v1"
+    assert saved.core_binding.migration["lossless"] is False
+    session_dir = tmp_path / ".paos-agent" / "sessions"
+    session_files = list(session_dir.glob("*.jsonl"))
+    assert len(session_files) == 1
+    session_text = session_files[0].read_text(encoding="utf-8")
+    assert '"type":"compaction"' in session_text
+    assert '"summary":"summary text"' in session_text
+
+
+@pytest.mark.asyncio
+async def test_real_core_transports_large_assistant_and_thinking_messages(
+    tmp_path: Path,
+) -> None:
+    store = ConversationStore(tmp_path / "history")
+    large_text = "A" * (70 * 1024)
+    large_thinking = "T" * (70 * 1024)
+    model = ModelConfig(
+        provider="fake",
+        model="fake",
+        fake_responses=(
+            {"thinking": large_thinking, "text": large_text},
+            {"text": "second aligned reply"},
+        ),
+    )
+    host = await AgentHost.create(
+        store=store,
+        conversation_id="large-transport",
+        model=model,
+        transport_factory=_factory,
+    )
+    try:
+        first = await host.submit("large prompt")
+        assert first.ok, first.error
+        assert first.text == large_text
+        second = await host.submit("second prompt")
+        assert second.ok, second.error
+        assert second.text == "second aligned reply"
+    finally:
+        await host.close()
+
+    saved = store.load("large-transport")
+    assert [message["role"] for message in saved.messages] == [
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+    ]
+    assert saved.messages[1]["content"][0]["text"] == large_text
+    assert saved.messages[-1]["content"][0]["text"] == "second aligned reply"
+    # Thinking blocks stay in the Core session, not in the Host display record.
+    assert large_thinking not in json.dumps(saved.messages)
+    session_files = list((tmp_path / ".paos-agent" / "sessions").glob("*.jsonl"))
+    assert len(session_files) == 1
+    assert large_thinking in session_files[0].read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_real_core_missing_bound_session_fails_without_host_reseed(
+    tmp_path: Path,
+) -> None:
+    from PhyAgentOS.agent_host import CoreUnavailableError
+    from PhyAgentOS.agent_host.history import CoreSessionBinding
+
+    store = ConversationStore(tmp_path / "history")
+    conversation = store.create("missing-core")
+    conversation.append(
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "legacy host message"}],
+            "timestamp": 1,
+        }
+    )
+    conversation.core_binding = CoreSessionBinding(core_session_id="core_missing")
+    store.save(conversation)
+    before = json.loads((tmp_path / "history" / "missing-core.json").read_text())
+
+    with pytest.raises(CoreUnavailableError, match="refusing to create an empty session"):
+        await AgentHost.create(
+            store=store,
+            conversation_id="missing-core",
+            model=ModelConfig(provider="fake", model="fake"),
+            transport_factory=_factory,
+        )
+    after = store.load("missing-core")
+    assert after.core_session_id == "core_missing"
+    assert [message["role"] for message in after.messages] == ["user"]
+    assert json.loads((tmp_path / "history" / "missing-core.json").read_text()) == before
+    session_dir = tmp_path / ".paos-agent" / "sessions"
+    assert not session_dir.exists() or list(session_dir.glob("*.jsonl")) == []
+
+
+@pytest.mark.asyncio
+async def test_real_core_exports_full_paginated_history_read_only(tmp_path: Path) -> None:
+    image_path = tmp_path / "frame.png"
+    payload = b"\x89PNG\r\n\x1a\nframe"
+    image_path.write_bytes(payload)
+    store = ConversationStore(tmp_path / "history")
+    model = ModelConfig(
+        provider="fake",
+        model="fake",
+        fake_responses=(
+            {
+                "thinking": "planning frame inspection",
+                "toolCalls": [
+                    {
+                        "id": "call-export",
+                        "name": "image",
+                        "arguments": {
+                            "mode": "vision",
+                            "image_path": str(image_path),
+                            "text": "what is in the frame?",
+                        },
+                    }
+                ],
+            },
+            {
+                "thinking": "final frame reasoning",
+                "text": "I see the frame.",
+            },
+        ),
+    )
+    host = await AgentHost.create(
+        store=store,
+        conversation_id="export-e2e",
+        model=model,
+        transport_factory=_factory,
+    )
+    try:
+        result = await host.submit("look at the frame")
+        assert result.ok, result.error
+        before = (tmp_path / "history" / "export-e2e.json").read_text(
+            encoding="utf-8"
+        )
+        session_dir = tmp_path / ".paos-agent" / "sessions"
+        session_files_before = {
+            path.name: path.read_text(encoding="utf-8")
+            for path in session_dir.glob("*.jsonl")
+        }
+        display_before = json.loads(before)["messages"]
+        core_session_id = host.conversation.core_session_id
+        assert core_session_id is not None
+
+        exported: list[dict] = []
+        cursor = None
+        pages = 0
+        while True:
+            page = await host.export_core_session(
+                cursor=cursor, max_entries=1
+            )
+            assert page.conversation_id == "export-e2e"
+            assert page.core_session_id == core_session_id
+            assert len(page.messages) == 1
+            exported.extend(page.messages)
+            pages += 1
+            if page.next_cursor is None:
+                break
+            cursor = page.next_cursor
+            assert pages < 10
+
+        assert pages > 1
+        assert [message["role"] for message in exported] == [
+            "user",
+            "assistant",
+            "toolResult",
+            "assistant",
+        ]
+        first_assistant = exported[1]
+        assert any(
+            block.get("type") == "thinking"
+            and block.get("thinking") == "planning frame inspection"
+            for block in first_assistant["content"]
+        )
+        assert any(
+            block.get("type") == "toolCall" and block.get("name") == "image"
+            for block in first_assistant["content"]
+        )
+        tool_result = exported[2]
+        image_block = next(
+            block
+            for block in tool_result["content"]
+            if block.get("type") == "image"
+        )
+        assert image_block["mimeType"] == "image/png"
+        assert base64.b64decode(image_block["data"]) == payload
+        last_assistant = exported[3]
+        assert any(
+            block.get("type") == "thinking"
+            and block.get("thinking") == "final frame reasoning"
+            for block in last_assistant["content"]
+        )
+        assert any(
+            block.get("type") == "text" and block.get("text") == "I see the frame."
+            for block in last_assistant["content"]
+        )
+
+        assert (
+            tmp_path / "history" / "export-e2e.json"
+        ).read_text(encoding="utf-8") == before
+        assert [message for message in host.conversation.messages] == display_before
+        assert {
+            path.name: path.read_text(encoding="utf-8")
+            for path in session_dir.glob("*.jsonl")
+        } == session_files_before
+    finally:
+        await host.close()
+
+
+@pytest.mark.asyncio
+async def test_real_core_missing_bound_session_export_fails_without_reseed(
+    tmp_path: Path,
+) -> None:
+    from PhyAgentOS.agent_host import CoreUnavailableError
+    from PhyAgentOS.agent_host.history import CoreSessionBinding
+
+    store = ConversationStore(tmp_path / "history")
+    conversation = store.create("missing-export")
+    conversation.core_binding = CoreSessionBinding(core_session_id="core_missing")
+    store.save(conversation)
+    before = (tmp_path / "history" / "missing-export.json").read_text(
+        encoding="utf-8"
+    )
+    host = AgentHost(
+        store.load("missing-export"),
+        store=store,
+        model=ModelConfig(provider="fake", model="fake"),
+        transport_factory=_factory,
+    )
+    with pytest.raises(CoreUnavailableError, match="refusing to create an empty session"):
+        await host.export_core_session()
+    assert host.conversation.core_session_id == "core_missing"
+    assert (tmp_path / "history" / "missing-export.json").read_text(
+        encoding="utf-8"
+    ) == before
+
+
+@pytest.mark.asyncio
+async def test_real_core_rejects_incompatible_protocol_version(tmp_path: Path) -> None:
+    transport = await _factory()
+    try:
+        ready = await transport.receive()
+        assert ready is not None
+        assert ready["type"] == "ready"
+        assert ready["protocol_version"] == PROTOCOL_VERSION
+        await transport.send(
+            {
+                "type": "open",
+                "protocol_version": PROTOCOL_VERSION - 1,
+                "conversation_id": "wrong-version",
+                "system_prompt": "system",
+                "tools": [],
+                "model": {"provider": "fake", "model": "fake"},
+                "agent_dir": str(tmp_path / ".paos-agent"),
+                "cwd": str(tmp_path),
+            }
+        )
+        response = await transport.receive()
+        assert response is not None
+        assert response["type"] == "error"
+        assert "protocol_version" in response["message"]
+    finally:
+        await transport.close()
