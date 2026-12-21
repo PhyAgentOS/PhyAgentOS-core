@@ -2,7 +2,7 @@
 
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { setEmbeddedQuickJSWasmPath } from "@earendil-works/pi-coding-agent";
+import { setEmbeddedQuickJSWasmPath } from "./runtime/coding-agent/config.ts";
 import { createAgentCore } from "./loop.ts";
 import {
 	decodeIncomingMessage,

@@ -47,7 +47,6 @@ allow-direct-references = true
 [tool.hatch.build.targets.wheel]
 packages = ["PhyAgentOS"]
 exclude = [
-    "PhyAgentOS/agent/**",
     "PhyAgentOS/agent_core/**",
     "PhyAgentOS/agent_model/**",
     "**/node_modules/**",
@@ -63,7 +62,7 @@ exclude = [
 "PhyAgentOS/agent_core/dist/photon_rs_bg.wasm" = "PhyAgentOS/agent_core/dist/photon_rs_bg.wasm"
 "PhyAgentOS/agent_core/dist/quickjs.wasm" = "PhyAgentOS/agent_core/dist/quickjs.wasm"
 "PhyAgentOS/agent_core/dist/THIRD_PARTY_NOTICES.txt" = "PhyAgentOS/agent_core/dist/THIRD_PARTY_NOTICES.txt"
-"PhyAgentOS/agent/LICENSE" = "PhyAgentOS/agent_core/licenses/pi-LICENSE"
+"PhyAgentOS/agent_core/licenses/pi-LICENSE" = "PhyAgentOS/agent_core/licenses/pi-LICENSE"
 
 [tool.hatch.build]
 include = [
@@ -92,7 +91,7 @@ include = [
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-extend-exclude = ["PhyAgentOS/agent"]
+extend-exclude = []
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "N", "W"]

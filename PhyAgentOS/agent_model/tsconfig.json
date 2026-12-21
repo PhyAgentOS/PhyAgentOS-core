@@ -1,11 +1,24 @@
 {
 	"compilerOptions": {
-		"target": "ES2022",
+		"target": "ES2024",
 		"module": "NodeNext",
 		"moduleResolution": "NodeNext",
-		"lib": [
-			"ES2022"
-		],
+		"esModuleInterop": true,
+		"resolveJsonModule": true,
+		"paths": {
+			"@paos/agent-model/runtime/ai/compat": ["./src/runtime/ai/compat.ts"],
+			"@paos/agent-model/runtime/ai/*": ["./src/runtime/ai/*"],
+			"@paos/agent-model/runtime/ai": ["./src/runtime/ai/index.ts"],
+			"@paos/agent-model/runtime/ai/api/*": ["./src/runtime/ai/api/*"],
+			"@paos/agent-model/runtime/ai/providers/*": ["./src/runtime/ai/providers/*"],
+			"@paos/agent-model/runtime/ai/utils/*": ["./src/runtime/ai/utils/*"],
+			"@paos/agent-model/runtime/schema": ["./src/runtime/schema/index.ts"],
+			"@paos/agent-model/runtime/schema/formats": ["./src/runtime/schema/formats/index.ts"],
+			"@paos/agent-model/runtime/schema/*": ["./src/runtime/schema/*"],
+			"@paos/agent-model/runtime/telemetry": ["./src/runtime/telemetry/index.ts"],
+			"@paos/agent-model/runtime/telemetry/*": ["./src/runtime/telemetry/*"]
+		},
+		"lib": ["ES2024"],
 		"outDir": "dist",
 		"rootDir": ".",
 		"strict": true,

@@ -1,10 +1,10 @@
 /**
  * Narrow compatibility layer for runtime session internals that the public API
- * does not expose yet. Pinned to @earendil-works/pi-coding-agent 1.6.0;
+ * does not expose yet. Kept local to the PAOS Core runtime;
  * agent_core/test/agent_core.test.ts covers tool refresh and context injection.
  */
 
-import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import type { AgentSession } from "@paos/agent-core/runtime/coding-agent";
 
 interface SessionInternals {
 	_customTools: unknown;

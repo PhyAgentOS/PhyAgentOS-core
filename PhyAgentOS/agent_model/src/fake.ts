@@ -9,7 +9,7 @@ import {
 	type FauxContentBlock,
 	type JsonObject,
 	type StopReason,
-} from "@earendil-works/pi-ai";
+} from "./runtime/ai/index.ts";
 import type { FakeResponse } from "./config.ts";
 
 export function fakeResponseToAssistantMessage(

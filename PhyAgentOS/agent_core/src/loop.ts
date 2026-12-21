@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { ThinkingLevel } from "@paos/agent-core/runtime/agent";
 import {
 	type Api,
 	type AssistantMessage as RuntimeAssistantMessage,
@@ -23,7 +23,7 @@ import {
 	type ToolResultMessage,
 	type Usage,
 	type UserMessage as RuntimeUserMessage,
-} from "@earendil-works/pi-ai";
+} from "@paos/agent-model/runtime/ai";
 import {
 	COMPACTION_SUMMARY_PREFIX,
 	COMPACTION_SUMMARY_SUFFIX,
@@ -44,7 +44,7 @@ import {
 	SettingsManager,
 	type AgentSession,
 	type AgentSessionEvent,
-} from "@earendil-works/pi-coding-agent";
+} from "@paos/agent-core/runtime/coding-agent";
 import type { ModelConfig } from "@paos/agent-model";
 import {
 	replaceSessionCustomTools,

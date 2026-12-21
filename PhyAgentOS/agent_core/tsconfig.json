@@ -1,11 +1,30 @@
 {
 	"compilerOptions": {
-		"target": "ES2022",
+		"target": "ES2024",
 		"module": "NodeNext",
 		"moduleResolution": "NodeNext",
-		"lib": [
-			"ES2022"
-		],
+		"lib": ["ES2024"],
+		"esModuleInterop": true,
+		"resolveJsonModule": true,
+		"paths": {
+			"@paos/agent-core/runtime/agent": ["./src/runtime/agent/index.ts"],
+			"@paos/agent-core/runtime/agent/*": ["./src/runtime/agent/*"],
+			"@paos/agent-core/runtime/coding-agent": ["./src/runtime/coding-agent/index.ts"],
+			"@paos/agent-core/runtime/coding-agent/*": ["./src/runtime/coding-agent/*"],
+			"@paos/agent-core/runtime/tui": ["./src/runtime/tui/index.ts"],
+			"@paos/agent-core/runtime/tui/*": ["./src/runtime/tui/*"],
+			"@paos/agent-core/runtime/mcp": ["./src/runtime/mcp/index.ts"],
+			"@paos/agent-core/runtime/mcp/oauth": ["./src/runtime/mcp/oauth/index.ts"],
+			"@paos/agent-core/runtime/mcp/*": ["./src/runtime/mcp/*"],
+			"@paos/agent-core/runtime/codemode": ["./src/runtime/codemode/index.ts"],
+			"@paos/agent-core/runtime/codemode/*": ["./src/runtime/codemode/*"],
+			"@paos/agent-model/runtime/ai": ["../agent_model/dist/src/runtime/ai/index.d.ts"],
+			"@paos/agent-model/runtime/ai/*": ["../agent_model/dist/src/runtime/ai/*.d.ts"],
+			"@paos/agent-model/runtime/schema": ["../agent_model/dist/src/runtime/schema/index.d.ts"],
+			"@paos/agent-model/runtime/schema/*": ["../agent_model/dist/src/runtime/schema/*.d.ts"],
+			"@paos/agent-model/runtime/telemetry": ["../agent_model/dist/src/runtime/telemetry/index.d.ts"],
+			"@paos/agent-model/runtime/telemetry/*": ["../agent_model/dist/src/runtime/telemetry/*.d.ts"]
+		},
 		"outDir": "dist",
 		"rootDir": ".",
 		"strict": true,

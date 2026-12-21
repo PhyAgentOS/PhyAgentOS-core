@@ -3,10 +3,9 @@
 Host/Core execution core for the built-in PAOS Agent. It owns the JSONL
 protocol, the session adapter, and the Host tool bridge.
 
-The upstream agent-runtime source is kept under `../agent/` and wired into this
-workspace. It supplies the session, model, compaction, retry, and extension APIs
-used by `agent_core`. The PAOS adapter uses upstream session and resource APIs,
-compaction, retry and overflow recovery, tool extensions, and model runtime.
+The runtime source used by PAOS Core is kept under `src/runtime/`. Model
+protocols and provider implementations used by Core are kept under
+`../agent_model/src/runtime/`. The build has no Pi monorepo workspace.
 
 ## Build
 
@@ -18,10 +17,8 @@ From the repository root, one entry point is enough:
 bash scripts/build_agent_core.sh
 ```
 
-The script installs the pinned workspace dependencies, hydrates the model
-catalog when `agent/packages/ai/src/providers/data` is missing, builds the upstream
-runtime packages, then builds the PAOS model and core packages and bundles
-the worker. It produces:
+The script installs pinned npm dependencies, builds the PAOS Model and Core
+packages, and bundles the worker. It produces:
 
 - `PhyAgentOS/agent_core/dist/worker.mjs`
 - `PhyAgentOS/agent_core/dist/THIRD_PARTY_NOTICES.txt`
@@ -31,8 +28,6 @@ Manual equivalent:
 ```bash
 cd PhyAgentOS
 npm ci --ignore-scripts
-npm run generate-models -w @earendil-works/pi-ai
-npm run build:agent-runtime
 npm run build
 npm test
 ```
@@ -47,7 +42,7 @@ npm test
 - `test/` — protocol, loop, compaction, session persistence, provider, and
   tool-bridge tests
 - `scripts/build-bundle.mjs` — esbuild bundle plus license notices
-- `../agent/` — restored upstream runtime source (MIT; provenance is recorded there)
+- `src/runtime/` — runtime source maintained inside PAOS Core
 
 ## Runtime
 
@@ -103,13 +98,11 @@ The bundle copies `codemode-worker.js`, `photon_rs_bg.wasm`, and
 
 ## Upstream source
 
-The restored upstream sources come from `earendil-works/pi` at commit
-`d4760131efe0740b9b7f7ad1f126734b96a011c0` (also the `a40d862` import baseline)
-under `../agent/`; see `../agent/UPSTREAM.md`. The PAOS workspace builds the
-Agent runtime packages (`schema`, `telemetry`, `ai`, `agent`, `tui`, `mcp`,
-`codemode`, `coding-agent`); the restored `chord`, `durable`, `env`, `evals`
-packages and `apps/` are kept as upstream source only and are not part of the
-PAOS default build or wheel.
+Runtime source was migrated from `earendil-works/pi` commit
+`d4760131efe0740b9b7f7ad1f126734b96a011c0` (the `a40d862` import baseline) into
+PAOS Core and Model source directories. Pi applications and unrelated workspace
+packages are not included. The retained source license is at
+`licenses/pi-LICENSE`.
 
-All retained upstream source is MIT licensed; the license text is reproduced in
-the generated `dist/THIRD_PARTY_NOTICES.txt`.
+Retained source is MIT licensed; license text is kept in
+`licenses/pi-LICENSE` and reproduced in `dist/THIRD_PARTY_NOTICES.txt`.

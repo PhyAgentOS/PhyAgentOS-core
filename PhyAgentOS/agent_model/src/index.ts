@@ -2,5 +2,5 @@
 
 export * from "./config.ts";
 export * from "./fake.ts";
-export * from "@earendil-works/pi-ai";
-export type { Static } from "@earendil-works/pi-schema";
+export * from "./runtime/ai/index.ts";
+export type { Static } from "./runtime/schema/index.ts";

@@ -3,7 +3,7 @@
 	"version": "0.1.0",
 	"private": true,
 	"type": "module",
-	"description": "PAOS model adapter over pi-ai.",
+	"description": "PAOS model types, providers, and runtime.",
 	"engines": {
 		"node": ">=22.19.0"
 	},
@@ -13,11 +13,70 @@
 		".": {
 			"types": "./dist/src/index.d.ts",
 			"import": "./dist/src/index.js"
+		},
+		"./runtime/schema": {
+			"types": "./dist/src/runtime/schema/index.d.ts",
+			"import": "./dist/src/runtime/schema/index.js"
+		},
+		"./runtime/telemetry": {
+			"types": "./dist/src/runtime/telemetry/index.d.ts",
+			"import": "./dist/src/runtime/telemetry/index.js"
+		},
+		"./runtime/*": {
+			"types": "./dist/src/runtime/*.d.ts",
+			"import": "./dist/src/runtime/*.js"
+		},
+		"./runtime/ai/compat": {
+			"types": "./dist/src/runtime/ai/compat.d.ts",
+			"import": "./dist/src/runtime/ai/compat.js"
+		},
+		"./runtime/ai": {
+			"types": "./dist/src/runtime/ai/index.d.ts",
+			"import": "./dist/src/runtime/ai/index.js"
+		},
+		"./runtime/ai/*": {
+			"types": "./dist/src/runtime/ai/*.d.ts",
+			"import": "./dist/src/runtime/ai/*.js"
+		},
+		"./runtime/ai/providers/all": {
+			"types": "./dist/src/runtime/ai/providers/all.d.ts",
+			"import": "./dist/src/runtime/ai/providers/all.js"
+		},
+		"./runtime/ai/providers/*": {
+			"types": "./dist/src/runtime/ai/providers/*.d.ts",
+			"import": "./dist/src/runtime/ai/providers/*.js"
+		},
+		"./runtime/ai/api/*": {
+			"types": "./dist/src/runtime/ai/api/*.d.ts",
+			"import": "./dist/src/runtime/ai/api/*.js"
+		},
+		"./runtime/ai/utils/*": {
+			"types": "./dist/src/runtime/ai/utils/*.d.ts",
+			"import": "./dist/src/runtime/ai/utils/*.js"
+		},
+		"./runtime/ai/models": {
+			"types": "./dist/src/runtime/ai/models.d.ts",
+			"import": "./dist/src/runtime/ai/models.js"
+		},
+		"./runtime/ai/oauth": {
+			"types": "./dist/src/runtime/ai/oauth.d.ts",
+			"import": "./dist/src/runtime/ai/oauth.js"
+		},
+		"./runtime/schema/formats": {
+			"types": "./dist/src/runtime/schema/formats/index.d.ts",
+			"import": "./dist/src/runtime/schema/formats/index.js"
 		}
 	},
 	"dependencies": {
-		"@earendil-works/pi-ai": "1.6.0",
-		"@earendil-works/pi-schema": "1.6.0"
+		"@anthropic-ai/sdk": "0.129.0",
+		"@aws-sdk/client-bedrock-runtime": "3.1127.0",
+		"@aws-sdk/credential-provider-node": "3.972.82",
+		"@google/genai": "3.6.1",
+		"@smithy/node-http-handler": "4.12.1",
+		"http-proxy-agent": "9.1.0",
+		"https-proxy-agent": "9.1.0",
+		"openai": "7.59.0",
+		"partial-json": "0.1.7"
 	},
 	"scripts": {
 		"build": "tsc -p tsconfig.json",

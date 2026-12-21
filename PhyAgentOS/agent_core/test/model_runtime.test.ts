@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { Context } from "@earendil-works/pi-ai";
+import type { Context } from "@paos/agent-model/runtime/ai";
 import type { ModelConfig } from "@paos/agent-model";
 import {
 	createPaosModelRuntime,

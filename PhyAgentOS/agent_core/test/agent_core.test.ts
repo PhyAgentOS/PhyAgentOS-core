@@ -11,8 +11,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { Context } from "@earendil-works/pi-ai";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import type { Context } from "@paos/agent-model/runtime/ai";
+import { SessionManager } from "../src/runtime/coding-agent/core/session-manager.ts";
 import { createAgentCore } from "../src/loop.ts";
 import { createPaosModelRuntime } from "../src/model_runtime.ts";
 import {
@@ -117,8 +117,8 @@ function createHarness(): Harness {
 			const existing = events.find(predicate);
 			if (existing) return Promise.resolve(existing);
 			return new Promise((resolve, reject) => {
-				const timer = setTimeout(() => {
-					reject(new Error("timed out waiting for Core event"));
+			const timer = setTimeout(() => {
+				reject(new Error("timed out waiting for Core event"));
 				}, timeoutMs);
 				waiters.push({
 					predicate,

@@ -8,9 +8,9 @@ import {
 	type Api,
 	type ClientIdentity,
 	type Model,
-} from "@earendil-works/pi-ai";
-import { streamSimple as openAICompletionsStreamSimple } from "@earendil-works/pi-ai/api/openai-completions";
-import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+} from "@paos/agent-model/runtime/ai";
+import { streamSimple as openAICompletionsStreamSimple } from "@paos/agent-model/runtime/ai/api/openai-completions";
+import { ModelRuntime } from "@paos/agent-core/runtime/coding-agent";
 import {
 	fakeResponseToAssistantMessage,
 	type ModelConfig,
