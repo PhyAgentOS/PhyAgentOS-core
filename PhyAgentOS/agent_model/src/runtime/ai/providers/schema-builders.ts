@@ -1,4 +1,4 @@
-// Builders for pi-ai's own configuration schemas (model metadata, compat settings): pi-schema's builders, shaped like the
+// Builders for PAOS model runtime's own configuration schemas (model metadata, compat settings): PAOS schema's builders, shaped like the
 // TypeBox schemas they replace, so models.json and the catalog validate exactly as before.
 
 import {

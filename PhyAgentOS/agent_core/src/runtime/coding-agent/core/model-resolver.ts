@@ -11,8 +11,7 @@ import {
 	modelsAreEqual,
 } from "@paos/agent-model/runtime/ai";
 import { minimatch } from "minimatch";
-import { isValidThinkingLevel } from "../cli/args.ts";
-import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
+import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "./defaults.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
 
 /** Default chat model IDs for providers with built-in chat models. */
@@ -23,7 +22,6 @@ export const defaultModelPerProvider: Partial<Record<KnownProvider, string>> = {
 	openai: "gpt-6.2-sol",
 	azure: "gpt-6.2-sol",
 	"openai-codex": "gpt-6.2-sol",
-	radius: "balanced",
 	nvidia: "nvidia/nemotron-3.5-super-vl-120b-a12b",
 	deepseek: "deepseek-v4-pro",
 	google: "gemini-4-argon",
@@ -120,8 +118,9 @@ type ResolvedOrAmbiguous = Exclude<ModelReferenceResult, { status: "not-found" }
 function splitThinkingSuffix(text: string): { base: string; thinkingLevel: ThinkingLevel } | undefined {
 	const colonIndex = text.lastIndexOf(":");
 	const suffix = text.substring(colonIndex + 1);
-	if (colonIndex === -1 || !isValidThinkingLevel(suffix)) return undefined;
-	return { base: text.substring(0, colonIndex), thinkingLevel: suffix };
+	const thinkingLevel = THINKING_LEVEL_OPTIONS.find((level) => level === suffix);
+	if (colonIndex === -1 || !thinkingLevel) return undefined;
+	return { base: text.substring(0, colonIndex), thinkingLevel };
 }
 
 function splitProviderPrefix(
@@ -298,19 +297,6 @@ function isAlias(id: string): boolean {
 	return id.endsWith("-latest") || !/-\d{8}$/.test(id);
 }
 
-function buildFallbackModel(providerModels: [Model<Api>, ...Model<Api>[]], modelId: string): Model<Api> {
-	const defaultId = defaultModelPerProvider[providerModels[0].provider as KnownProvider];
-	const baseModel = defaultId
-		? (providerModels.find((m) => m.id === defaultId) ?? providerModels[0])
-		: providerModels[0];
-
-	return {
-		...baseModel,
-		id: modelId,
-		name: modelId,
-	};
-}
-
 export interface ModelScopeDiagnostic {
 	type: "warning";
 	code: "no-match" | "invalid-thinking-level" | "ambiguous";
@@ -411,114 +397,6 @@ export async function resolveModelScopeWithDiagnostics(
 	options?: AuthOperationOptions,
 ): Promise<ResolveModelScopeResult> {
 	return resolveModelScopeFromModels(patterns, await modelRuntime.getAvailable(undefined, options));
-}
-
-export interface ResolveCliModelResult {
-	model: Model<Api> | undefined;
-	thinkingLevel?: ThinkingLevel;
-	warning: string | undefined;
-	/**
-	 * Error message suitable for CLI display.
-	 * When set, model will be undefined.
-	 */
-	error: string | undefined;
-}
-
-/**
- * Resolve a single model from CLI flags.
- *
- * Supports:
- * - --provider <provider> --model <pattern>
- * - --model <provider>/<pattern>
- * - Fuzzy matching (same rules as model scoping: exact id, then partial id/name)
- *
- * Note: This does not apply the thinking level by itself, but it may *parse* and
- * return a thinking level from "<pattern>:<thinking>" so the caller can apply it.
- */
-export function resolveCliModel(options: {
-	cliProvider?: string;
-	cliModel?: string;
-	cliThinking?: ThinkingLevel;
-	/** `--api-key` was supplied for the selected provider. */
-	inlineApiKey?: boolean;
-	modelRuntime: ModelRuntime;
-}): ResolveCliModelResult {
-	const { cliProvider, cliModel, cliThinking, inlineApiKey, modelRuntime } = options;
-
-	if (!cliModel) {
-		return { model: undefined, warning: undefined, error: undefined };
-	}
-
-	// Important: use *all* models here, not just models with pre-configured auth.
-	// This allows "--api-key" to be used for first-time setup.
-	const models = [...modelRuntime.getModels()];
-	if (models.length === 0) {
-		return {
-			model: undefined,
-			warning: undefined,
-			error: "No models available. Check your installation or add models to models.json.",
-		};
-	}
-
-	const provider = cliProvider
-		? models.find((m) => m.provider.toLowerCase() === cliProvider.toLowerCase())?.provider
-		: undefined;
-	if (cliProvider && !provider) {
-		return {
-			model: undefined,
-			warning: undefined,
-			error: `Unknown provider "${cliProvider}". Use --list-models to see available providers/models.`,
-		};
-	}
-
-	const result = resolveModelReference(
-		{ text: cliModel, provider, thinkingSuffix: "strict", fuzzy: true },
-		models,
-		// An inline key goes to whichever provider is selected, so stored credentials must not choose it
-		inlineApiKey ? () => false : (providerId) => modelRuntime.hasConfiguredAuth(providerId),
-	);
-	if (result.status === "resolved") {
-		return { model: result.model, thinkingLevel: result.thinkingLevel, warning: result.warning, error: undefined };
-	}
-	if (result.status === "ambiguous") {
-		const matches = result.candidates
-			.map((m) => `${m.provider}/${m.id}`)
-			.sort((a, b) => a.localeCompare(b))
-			.join(", ");
-		const authHint = inlineApiKey
-			? "--api-key does not choose a provider."
-			: result.usableCount === 0
-				? "No matching provider is authenticated."
-				: "More than one matching provider is authenticated.";
-		return {
-			model: undefined,
-			warning: undefined,
-			error: `Model "${cliModel}" is ambiguous across providers: ${matches}. ${authHint} Use --provider or provider/model.`,
-		};
-	}
-
-	const { target } = result;
-	if (!target) {
-		return {
-			model: undefined,
-			warning: undefined,
-			error: `Model "${cliModel}" not found. Use --list-models to see available models.`,
-		};
-	}
-
-	// Use the thinking level suffix only when --thinking is not explicitly provided; otherwise it
-	// stays part of the custom model id.
-	// e.g. "zai-org/GLM-5.1-FP8:high" → modelId="zai-org/GLM-5.1-FP8", fallbackThinking="high"
-	const modelId = cliThinking ? target.modelText : target.modelId;
-	const fallbackThinking = cliThinking ? undefined : target.thinkingLevel;
-	const fallbackModel = buildFallbackModel(target.providerModels, modelId);
-	const requestedThinking = cliThinking ?? fallbackThinking;
-	return {
-		model: requestedThinking && requestedThinking !== "off" ? { ...fallbackModel, reasoning: true } : fallbackModel,
-		thinkingLevel: fallbackThinking,
-		warning: `Model "${modelId}" not found for provider "${target.provider}". Using custom model id.`,
-		error: undefined,
-	};
 }
 
 export interface InitialModelResult {

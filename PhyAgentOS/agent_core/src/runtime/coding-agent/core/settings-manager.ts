@@ -18,7 +18,6 @@ import type {
 	MermaidRenderingMode,
 	PackageSource,
 	QuietStartup,
-	SessionShareDestination,
 	Settings,
 	ThinkingBudgetsSettings,
 	TransportSetting,
@@ -42,7 +41,6 @@ export type {
 	ProviderRetrySettings,
 	QuietStartup,
 	RetrySettings,
-	SessionShareDestination,
 	Settings,
 	TerminalSettings,
 	ThinkingBudgetsSettings,
@@ -817,19 +815,6 @@ export class SettingsManager {
 		this.save();
 	}
 
-	getSessionShareDestination(): SessionShareDestination {
-		const destination = this.settings.sessionShareDestination;
-		return destination === "gist" || destination === "radius"
-			? destination
-			: SETTINGS_DEFAULTS.sessionShareDestination;
-	}
-
-	setSessionShareDestination(destination: SessionShareDestination): void {
-		this.globalSettings.sessionShareDestination = destination;
-		this.markModified("sessionShareDestination");
-		this.save();
-	}
-
 	getCompactionEnabled(): boolean {
 		return this.settings.compaction?.enabled ?? SETTINGS_DEFAULTS.compaction.enabled;
 	}
@@ -1058,13 +1043,13 @@ export class SettingsManager {
 		this.save();
 	}
 
-	getEnableInstallTelemetry(): boolean {
-		return this.settings.enableInstallTelemetry ?? SETTINGS_DEFAULTS.enableInstallTelemetry;
+	getEnableProviderAttribution(): boolean {
+		return this.settings.enableProviderAttribution ?? SETTINGS_DEFAULTS.enableProviderAttribution;
 	}
 
-	setEnableInstallTelemetry(enabled: boolean): void {
-		this.globalSettings.enableInstallTelemetry = enabled;
-		this.markModified("enableInstallTelemetry");
+	setEnableProviderAttribution(enabled: boolean): void {
+		this.globalSettings.enableProviderAttribution = enabled;
+		this.markModified("enableProviderAttribution");
 		this.save();
 	}
 
@@ -1240,7 +1225,7 @@ export class SettingsManager {
 		if (this.settings.terminal?.clearOnShrink !== undefined) {
 			return this.settings.terminal.clearOnShrink;
 		}
-		if (process.env.PI_CLEAR_ON_SHRINK === "1") return true;
+		if (process.env.PAOS_CLEAR_ON_SHRINK === "1") return true;
 		return SETTINGS_DEFAULTS.terminal.clearOnShrink;
 	}
 
@@ -1389,7 +1374,7 @@ export class SettingsManager {
 	}
 
 	getShowHardwareCursor(): boolean {
-		return this.settings.showHardwareCursor ?? process.env.PI_HARDWARE_CURSOR === "1";
+		return this.settings.showHardwareCursor ?? process.env.PAOS_HARDWARE_CURSOR === "1";
 	}
 
 	setShowHardwareCursor(enabled: boolean): void {

@@ -5,7 +5,8 @@ protocol, the session adapter, and the Host tool bridge.
 
 The runtime source used by PAOS Core is kept under `src/runtime/`. Model
 protocols and provider implementations used by Core are kept under
-`../agent_model/src/runtime/`. The build has no Pi monorepo workspace.
+`../agent_model/src/runtime/`. The workspace contains only these two PAOS
+packages.
 
 ## Build
 
@@ -96,13 +97,8 @@ The bundle copies `codemode-worker.js`, `photon_rs_bg.wasm`, and
 `quickjs.wasm` next to `worker.mjs` so packaged installs do not need
 `node_modules`.
 
-## Upstream source
+## Third-party license
 
-Runtime source was migrated from `earendil-works/pi` commit
-`d4760131efe0740b9b7f7ad1f126734b96a011c0` (the `a40d862` import baseline) into
-PAOS Core and Model source directories. Pi applications and unrelated workspace
-packages are not included. The retained source license is at
-`licenses/pi-LICENSE`.
-
-Retained source is MIT licensed; license text is kept in
-`licenses/pi-LICENSE` and reproduced in `dist/THIRD_PARTY_NOTICES.txt`.
+The runtime includes MIT-licensed upstream source. Its copyright and permission
+notice is retained at `licenses/pi-LICENSE` and reproduced in
+`dist/THIRD_PARTY_NOTICES.txt`.

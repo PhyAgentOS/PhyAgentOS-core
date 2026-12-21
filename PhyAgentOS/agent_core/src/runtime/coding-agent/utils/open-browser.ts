@@ -20,7 +20,7 @@ export function openBrowser(target: string): void {
 	// to the user, so keep the launcher failure from becoming a process crash.
 	// On WSL, xdg-open launches explorer.exe, which fails when the cwd's
 	// \\wsl.localhost\... path exceeds MAX_PATH (#11592). The target is a URL,
-	// so no launcher needs pi's cwd.
+	// so no launcher needs paos's cwd.
 	spawn(cmd, args, { stdio: "ignore", detached: true, cwd: "/" })
 		.on("error", () => {})
 		.unref();

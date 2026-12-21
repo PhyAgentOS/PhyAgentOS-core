@@ -17,7 +17,7 @@ import { createEventBus, type EventBus } from "../event-bus.ts";
 import type { ExecOptions } from "../exec.ts";
 import { execCommand } from "../exec.ts";
 import { type McpServerConfig, McpServerRegistry, validateMcpServerConfig } from "../mcp-servers.ts";
-import { readPiManifest } from "../pi-manifest.ts";
+import { readPaosManifest } from "../paos-manifest.ts";
 import { createSyntheticSourceInfo, getSyntheticPathSource, isSyntheticPath } from "../source-info.ts";
 import { time } from "../timings.ts";
 import type { ModelRouteRequest, VirtualModelDefinition } from "../virtual-models.ts";
@@ -79,27 +79,27 @@ function getAliases(): Record<string, string> {
 	const typeboxCompileEntry = require.resolve("typebox/compile");
 	const typeboxValueEntry = require.resolve("typebox/value");
 
-	const piCodingAgentEntry = packageIndex;
-	const piAgentCoreEntry = fileURLToPath(import.meta.resolve("@paos/agent-core/runtime/agent"));
-	const piTuiEntry = fileURLToPath(import.meta.resolve("@paos/agent-core/runtime/tui"));
-	// Extensions resolve the pi-ai root to the extension view: the compat
+	const paosCodingAgentEntry = packageIndex;
+	const paosAgentCoreEntry = fileURLToPath(import.meta.resolve("@paos/agent-core/runtime/agent"));
+	const paosTuiEntry = fileURLToPath(import.meta.resolve("@paos/agent-core/runtime/tui"));
+	// Extensions resolve the PAOS model runtime root to the extension view: the compat
 	// entrypoint (a strict superset of the core entrypoint) plus TypeBox's Type,
-	// Static and TSchema, so extensions using the old global API and pi-ai's
+	// Static and TSchema, so extensions using the old global API and PAOS model runtime's
 	// former TypeBox re-exports keep working.
-	const piAiCompatEntry = fileURLToPath(import.meta.resolve("@paos/agent-model/runtime/ai/compat"));
-	const piAiModelsEntry = fileURLToPath(import.meta.resolve("@paos/agent-model/runtime/ai/models"));
-	const piAiOauthEntry = fileURLToPath(import.meta.resolve("@paos/agent-model/runtime/ai/oauth"));
-	const piAiProvidersEntry = fileURLToPath(import.meta.resolve("@paos/agent-model/runtime/ai/providers/all"));
+	const paosAiCompatEntry = fileURLToPath(import.meta.resolve("@paos/agent-model/runtime/ai/compat"));
+	const paosAiModelsEntry = fileURLToPath(import.meta.resolve("@paos/agent-model/runtime/ai/models"));
+	const paosAiOauthEntry = fileURLToPath(import.meta.resolve("@paos/agent-model/runtime/ai/oauth"));
+	const paosAiProvidersEntry = fileURLToPath(import.meta.resolve("@paos/agent-model/runtime/ai/providers/all"));
 
 	_aliases = {
-		"@paos/agent-core/runtime/coding-agent": piCodingAgentEntry,
-		"@paos/agent-core/runtime/agent": piAgentCoreEntry,
-		"@paos/agent-core/runtime/tui": piTuiEntry,
-		"@paos/agent-model/runtime/ai/providers/all": piAiProvidersEntry,
-		"@paos/agent-model/runtime/ai/compat": piAiCompatEntry,
-		"@paos/agent-model/runtime/ai/models": piAiModelsEntry,
-		"@paos/agent-model/runtime/ai/oauth": piAiOauthEntry,
-		"@paos/agent-model/runtime/ai": piAiCompatEntry,
+		"@paos/agent-core/runtime/coding-agent": paosCodingAgentEntry,
+		"@paos/agent-core/runtime/agent": paosAgentCoreEntry,
+		"@paos/agent-core/runtime/tui": paosTuiEntry,
+		"@paos/agent-model/runtime/ai/providers/all": paosAiProvidersEntry,
+		"@paos/agent-model/runtime/ai/compat": paosAiCompatEntry,
+		"@paos/agent-model/runtime/ai/models": paosAiModelsEntry,
+		"@paos/agent-model/runtime/ai/oauth": paosAiOauthEntry,
+		"@paos/agent-model/runtime/ai": paosAiCompatEntry,
 		typebox: typeboxEntry,
 		"typebox/compile": typeboxCompileEntry,
 		"typebox/value": typeboxValueEntry,
@@ -181,7 +181,7 @@ export function createExtensionRuntime(): ExtensionRuntime {
 			if (state.staleMessage) return;
 			state.staleMessage =
 				message ??
-				"This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().";
+				"This extension ctx is stale after session replacement or reload. Do not use a captured paos or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().";
 			for (const unsubscribe of eventBusUnsubscribers) unsubscribe();
 			eventBusUnsubscribers.clear();
 		},
@@ -295,7 +295,7 @@ function createExtensionAPI(
 			assertActive();
 			if (typeof name !== "string" || name.length === 0) {
 				throw new Error(
-					`Command registered by extension "${extension.path}" must have a non-empty string name. Use pi.registerCommand("name", { description, handler }).`,
+					`Command registered by extension "${extension.path}" must have a non-empty string name. Use paos.registerCommand("name", { description, handler }).`,
 				);
 			}
 			if (typeof options?.handler !== "function") {
@@ -749,16 +749,16 @@ function isExtensionFile(name: string): boolean {
  * Resolve extension entry points from a directory.
  *
  * Checks for:
- * 1. package.json with "pi.extensions" field -> returns declared paths
+ * 1. package.json with "paos.extensions" field -> returns declared paths
  * 2. index.ts or index.js -> returns the index file
  *
  * Returns resolved paths or null if no entry points found.
  */
 function resolveExtensionEntries(dir: string): string[] | null {
-	// Check for package.json with "pi" field first
+	// Check for package.json with "paos" field first
 	const packageJsonPath = path.join(dir, "package.json");
 	if (fs.existsSync(packageJsonPath)) {
-		const manifest = readPiManifest(packageJsonPath);
+		const manifest = readPaosManifest(packageJsonPath);
 		if (manifest?.extensions?.length) {
 			const entries: string[] = [];
 			for (const extPath of manifest.extensions) {
@@ -792,7 +792,7 @@ function resolveExtensionEntries(dir: string): string[] | null {
  * Discovery rules:
  * 1. Direct files: `extensions/*.ts` or `*.js` → load
  * 2. Subdirectory with index: `extensions/* /index.ts` or `index.js` → load
- * 3. Subdirectory with package.json: `extensions/* /package.json` with "pi" field → load what it declares
+ * 3. Subdirectory with package.json: `extensions/* /package.json` with "paos" field → load what it declares
  *
  * No recursion beyond one level. Complex packages must use package.json manifest.
  */
@@ -866,7 +866,7 @@ export async function discoverAndLoadExtensions(
 	for (const p of configuredPaths) {
 		const resolved = resolvePath(p, resolvedCwd, { normalizeUnicodeSpaces: true });
 		if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
-			// Check for package.json with pi manifest or index.ts
+			// Check for package.json with paos manifest or index.ts
 			const entries = resolveExtensionEntries(resolved);
 			if (entries) {
 				addPaths(entries);

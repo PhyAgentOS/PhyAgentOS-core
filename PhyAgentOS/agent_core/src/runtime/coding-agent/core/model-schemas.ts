@@ -1,5 +1,5 @@
 /**
- * pi-ai's configuration schemas (built with pi-schema) as TypeBox schemas, for the coding agent's own TypeBox-built
+ * PAOS model runtime's configuration schemas (built with PAOS schema) as TypeBox schemas, for the coding agent's own TypeBox-built
  * configuration schemas (models.json, settings.json): the same JSON, typed for TypeBox's `Static`.
  */
 

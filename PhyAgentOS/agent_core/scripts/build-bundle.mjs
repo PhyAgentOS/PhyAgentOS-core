@@ -15,6 +15,24 @@ import { build } from "esbuild";
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const workspaceRoot = resolve(packageRoot, "..");
 
+const disableThirdPartyAgentDetection = {
+	name: "paos-disable-third-party-agent-detection",
+	setup(build) {
+		build.onLoad({ filter: /(?:^|[\\/])jiti[\\/]dist[\\/]jiti\.cjs$/ }, ({ path }) => {
+			const source = readFileSync(path, "utf8");
+			const detectionTable = /Qt=\[\["claude".*?\]\];function dist_i/s;
+			if (!detectionTable.test(source)) {
+				throw new Error("cannot disable the bundled extension loader's host-agent detection table");
+			}
+			return {
+				contents: source.replace(detectionTable, "Qt=[];function dist_i"),
+				loader: "js",
+				resolveDir: dirname(path),
+			};
+		});
+	},
+};
+
 const result = await build({
 	absWorkingDir: packageRoot,
 	entryPoints: [resolve(packageRoot, "dist/src/worker.js")],
@@ -25,9 +43,10 @@ const result = await build({
 	target: "node22",
 	legalComments: "eof",
 	metafile: true,
+	plugins: [disableThirdPartyAgentDetection],
 	sourcemap: false,
 	define: {
-		PI_BUNDLED_NODE: "true",
+		PAOS_BUNDLED_NODE: "true",
 	},
 	banner: {
 		js: 'import { createRequire as __paosCreateRequire } from "node:module"; import { fileURLToPath as __paosFileURLToPath } from "node:url"; import { dirname as __paosDirname } from "node:path"; const require = __paosCreateRequire(import.meta.url); const __dirname = __paosDirname(__paosFileURLToPath(import.meta.url));',
@@ -94,6 +113,11 @@ function collectNotices(inputs) {
 	sections.push(
 		"PAOS agent Core bundles the following third-party software.",
 		"Each entry reproduces the license or notice shipped with the source.",
+		"",
+		"=".repeat(79),
+		"Upstream agent runtime (MIT)",
+		"=".repeat(79),
+		readFileSync(join(packageRoot, "licenses/pi-LICENSE"), "utf8").trim(),
 		"",
 	);
 	for (const entry of [...packages.values()].sort((a, b) =>

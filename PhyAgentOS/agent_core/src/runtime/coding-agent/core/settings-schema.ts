@@ -1,5 +1,5 @@
 import { type Static, type TSchemaOptions, Type } from "typebox";
-import { ModelThinkingLevelSchema } from "./pi-ai-schemas.ts";
+import { ModelThinkingLevelSchema } from "./model-schemas.ts";
 import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
 
 function nonNegativeSafeInteger(options: { default?: number } = {}) {
@@ -226,13 +226,6 @@ export const SettingsSchema = Type.Object(
 				{ default: SETTINGS_DEFAULTS.transport },
 			),
 		),
-		sessionShareDestination: Type.Optional(
-			Type.Union([Type.Literal("auto"), Type.Literal("gist"), Type.Literal("radius")], {
-				description:
-					'Destination used by /share. "auto" uses Radius when authenticated and otherwise creates a GitHub gist.',
-				default: SETTINGS_DEFAULTS.sessionShareDestination,
-			}),
-		),
 		steeringMode: Type.Optional(
 			Type.Union([Type.Literal("all"), Type.Literal("one-at-a-time")], {
 				default: SETTINGS_DEFAULTS.steeringMode,
@@ -283,23 +276,16 @@ export const SettingsSchema = Type.Object(
 					'Command used for npm package lookup and installation, in argv form such as ["mise", "exec", "node@20", "--", "npm"].',
 			}),
 		),
-		selfUpdateCommand: Type.Optional(
-			Type.Array(Type.String(), {
-				minItems: 1,
-				description:
-					'Command `pi update` runs to update Pi itself, in argv form such as ["mise", "use", "-g", "npm:{packageName}@{version}"]. Placeholders: {packageName}, {version}, {installSpec}. PI_SELF_UPDATE_COMMAND takes precedence. Global setting only.',
-			}),
-		),
 		collapseChangelog: Type.Optional(
 			Type.Boolean({
 				description: "Show the condensed changelog after update; use /changelog for the full changelog.",
 				default: SETTINGS_DEFAULTS.collapseChangelog,
 			}),
 		),
-		enableInstallTelemetry: Type.Optional(
+		enableProviderAttribution: Type.Optional(
 			Type.Boolean({
-				description: "Send an anonymous version and update ping after changelog-detected updates.",
-				default: SETTINGS_DEFAULTS.enableInstallTelemetry,
+				description: "Identify PAOS in provider attribution headers.",
+				default: SETTINGS_DEFAULTS.enableProviderAttribution,
 			}),
 		),
 		enableAnalytics: Type.Optional(
@@ -404,7 +390,7 @@ export const SettingsSchema = Type.Object(
 			}),
 		),
 		httpProxy: Type.Optional(
-			Type.String({ description: "Proxy URL applied as HTTP_PROXY and HTTPS_PROXY for Pi-managed HTTP clients." }),
+			Type.String({ description: "Proxy URL applied as HTTP_PROXY and HTTPS_PROXY for PAOS-managed HTTP clients." }),
 		),
 		httpIdleTimeoutMs: Type.Optional(
 			timeoutSetting({
@@ -483,7 +469,6 @@ export interface CodemodeSettings extends Static<typeof CodemodeSettingsSchema> 
 export type DefaultProjectTrust = NonNullable<SettingsInput["defaultProjectTrust"]>;
 export type QuietStartup = NonNullable<SettingsInput["quietStartup"]>;
 export type TransportSetting = NonNullable<SettingsInput["transport"]>;
-export type SessionShareDestination = NonNullable<SettingsInput["sessionShareDestination"]>;
 export type PackageSource = Static<typeof PackageSourceSchema>;
 export type FullscreenExitOutput = NonNullable<SettingsInput["fullscreenExitOutput"]>;
 export type TuiMode = NonNullable<SettingsInput["tuiMode"]>;

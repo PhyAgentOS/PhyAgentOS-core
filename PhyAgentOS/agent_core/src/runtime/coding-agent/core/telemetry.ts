@@ -5,9 +5,11 @@ function isTruthyEnvFlag(value: string | undefined): boolean {
 	return value === "1" || value.toLowerCase() === "true" || value.toLowerCase() === "yes";
 }
 
-export function isInstallTelemetryEnabled(
+export function isProviderAttributionEnabled(
 	settingsManager: SettingsManager,
-	telemetryEnv: string | undefined = process.env.PI_TELEMETRY,
+	attributionEnv: string | undefined = process.env.PAOS_PROVIDER_ATTRIBUTION,
 ): boolean {
-	return telemetryEnv !== undefined ? isTruthyEnvFlag(telemetryEnv) : settingsManager.getEnableInstallTelemetry();
+	return attributionEnv !== undefined
+		? isTruthyEnvFlag(attributionEnv)
+		: settingsManager.getEnableProviderAttribution();
 }

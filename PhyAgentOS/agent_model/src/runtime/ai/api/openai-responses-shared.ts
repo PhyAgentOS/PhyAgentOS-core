@@ -274,7 +274,7 @@ function renderResponsesTranscript<TApi extends Api>(
 		}
 		if (toolSupport !== "additions") return;
 		const names = tools.map((tool) => tool.name);
-		const callId = `pi_tool_load_${shortHash(`${seed}:${names.join(",")}`)}`;
+		const callId = `paos_tool_load_${shortHash(`${seed}:${names.join(",")}`)}`;
 		messages.push({
 			type: "tool_search_call",
 			call_id: callId,
@@ -375,7 +375,7 @@ function renderResponsesTranscript<TApi extends Api>(
 					const textBlock = block as TextContent;
 					const parsedSignature = parseTextSignature(textBlock.textSignature);
 					const fallbackMessageId =
-						textBlockIndex === 0 ? `msg_pi_${msgIndex}` : `msg_pi_${msgIndex}_${textBlockIndex}`;
+						textBlockIndex === 0 ? `msg_paos_${msgIndex}` : `msg_paos_${msgIndex}_${textBlockIndex}`;
 					textBlockIndex++;
 					// OpenAI requires id to be max 64 characters
 					let msgId = parsedSignature?.id;
@@ -411,7 +411,7 @@ function renderResponsesTranscript<TApi extends Api>(
 
 					// OpenAI returns tool calls with status "completed", so replay them the same way. Over the Codex WebSocket,
 					// OpenAI keeps the previous response's items itself, and later reasoning is generated after calls that have
-					// the status. After 5 idle minutes the connection closes and pi sends the whole history again. If a call
+					// the status. After 5 idle minutes the connection closes and paos sends the whole history again. If a call
 					// lacks the status there, the history no longer matches, and from GPT-6.2 on OpenAI drops the reasoning
 					// that follows it (`prefix_mismatch`, #12367).
 					// Always "completed": a stream that ends with an unfinished tool call fails, and failed messages are not replayed.
@@ -648,7 +648,7 @@ export async function processResponsesStream<TApi extends Api>(
 	// Azure OpenAI can omit reasoning.encrypted_content from response.output_item.done
 	// and provide it only in response.completed.response.output. Backfill the
 	// persisted reasoning signature from the terminal response to keep store:false
-	// multi-turn replay stateless. See https://github.com/earendil-works/pi/issues/6409.
+	// multi-turn replay stateless. See upstream issue #6409.
 	const backfillReasoningSignatures = (responseOutput: ResponseOutputItem[]): void => {
 		for (const item of responseOutput) {
 			if (item.type !== "reasoning" || !item.encrypted_content) continue;

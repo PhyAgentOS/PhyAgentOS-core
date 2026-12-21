@@ -1911,10 +1911,10 @@ test("session export paginates by byte budget and validates binding and cursor",
 	}
 });
 
-test("opening a session does not mutate PI_CODING_AGENT_DIR", async () => {
+test("opening a session does not mutate PAOS_CODING_AGENT_DIR", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "paos-core-agentdir-"));
-	const previous = process.env.PI_CODING_AGENT_DIR;
-	delete process.env.PI_CODING_AGENT_DIR;
+	const previous = process.env.PAOS_CODING_AGENT_DIR;
+	delete process.env.PAOS_CODING_AGENT_DIR;
 	const harness = createHarness();
 	try {
 		await harness.send(
@@ -1925,11 +1925,11 @@ test("opening a session does not mutate PI_CODING_AGENT_DIR", async () => {
 			}),
 		);
 		await harness.waitFor((event) => event.type === "opened");
-		assert.equal(process.env.PI_CODING_AGENT_DIR, undefined);
+		assert.equal(process.env.PAOS_CODING_AGENT_DIR, undefined);
 	} finally {
 		await harness.close();
 		rmSync(dir, { recursive: true, force: true });
-		if (previous !== undefined) process.env.PI_CODING_AGENT_DIR = previous;
+		if (previous !== undefined) process.env.PAOS_CODING_AGENT_DIR = previous;
 	}
 });
 

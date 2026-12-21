@@ -15,7 +15,7 @@ import {
 	PartialModelCostSchema,
 	ProviderCompatSchema,
 	ThinkingLevelMapSchema,
-} from "./pi-ai-schemas.ts";
+} from "./model-schemas.ts";
 
 const SamplingParamsSchema = Type.Record(Type.String(), Type.Unknown());
 const SamplingParamsByThinkingLevelSchema = Type.Object(
@@ -105,7 +105,6 @@ const ProviderConfigSchema = Type.Object({
 				'API for the provider\'s models, such as "openai-completions", "openai-responses", "anthropic-messages", or "google-generative-ai".',
 		}),
 	),
-	oauth: Type.Optional(Type.Literal("radius", { description: "OAuth login flow. Requires baseUrl." })),
 	headers: Type.Optional(HeadersSchema),
 	compat: Type.Optional(ProviderCompatSchema),
 	authHeader: Type.Optional(

@@ -1,5 +1,4 @@
 {
-	"$schema": "https://pi.dev/schemas/theme.schema.json",
 	"name": "dark",
 	"appearance": "dark",
 	"vars": {

@@ -4,8 +4,8 @@ import { registerBundledOAuthFlowLoaders } from "./auth/oauth/load.ts";
  * Registers OAuth flow loaders with literal dynamic imports, for Node bundles
  * that split at dynamic imports (esbuild `splitting`, Chord's worker base):
  * each flow lands in a chunk loaded on its first use, inside the bundle.
- * Without it, pi-ai imports the flows through a variable specifier that
- * bundlers cannot follow, so a bundle loads them from pi-ai's own files.
+ * Without it, PAOS model runtime imports the flows through a variable specifier that
+ * bundlers cannot follow, so a bundle loads them from PAOS model runtime's own files.
  * Browser bundles must not import this module (the flows are Node-only).
  */
 export function registerLazyOAuthFlows(): void {
@@ -18,6 +18,5 @@ export function registerLazyOAuthFlows(): void {
 		kimiCoding: async () => (await import("./auth/oauth/kimi-coding.ts")).kimiCodingOAuth,
 		meta: async () => (await import("./auth/oauth/meta.ts")).metaOAuth,
 		xai: async () => (await import("./auth/oauth/xai.ts")).xaiOAuth,
-		radius: async (options) => (await import("./auth/oauth/radius.ts")).createRadiusOAuth(options),
 	});
 }

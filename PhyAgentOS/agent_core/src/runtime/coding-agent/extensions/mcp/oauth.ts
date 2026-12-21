@@ -1,11 +1,10 @@
 /**
- * OAuth sign-in for remote MCP servers: pi's credential store and its side of the sign-in.
+ * OAuth sign-in for remote MCP servers using the PAOS credential store.
  *
  * Connections never start a browser flow on their own. They send the stored access token and, after
  * a 401, try the stored refresh token. When that is not possible they fail with
- * `McpOAuthAuthorizationRequiredError`, and the user signs in through `/mcp` or `pi mcp login`, which
- * run pi-mcp's sign-in (PKCE, pi's Client ID Metadata Document or dynamic client registration) against
- * a loopback callback or a pasted redirect URL.
+ * `McpOAuthAuthorizationRequiredError`. The `/mcp` sign-in flow uses PKCE and dynamic client
+ * registration against a loopback callback or a pasted redirect URL.
  *
  * Credentials live in `<agent-dir>/mcp-auth.json`, keyed by server name and URL.
  */
@@ -20,7 +19,6 @@ import {
 	createMcpAuthProvider as createAuthProvider,
 	listenForLoopbackSignIn,
 	type McpAuthProvider,
-	type McpClientMetadataDocuments,
 	type McpOAuthServerStore,
 	type McpOAuthSettings,
 	type McpOAuthState,
@@ -33,7 +31,6 @@ import {
 import lockfile from "proper-lockfile";
 import { APP_NAME, getAgentDir } from "../../config.ts";
 import { type AuthStorageBackend, FileAuthStorageBackend } from "../../core/auth-storage.ts";
-import { isClientMetadataDocumentCallback } from "../../core/mcp-servers.ts";
 
 /** A refresh lock that its holder stopped renewing (the process was killed) is taken over after this. */
 const REFRESH_LOCK_STALE_MS = 20_000;
@@ -156,29 +153,21 @@ export class McpOAuthCredentialStore {
 	}
 }
 
-/** pi's Client ID Metadata Documents on pi.dev: `client.json` and `<callback ID>/client.json`. */
-const PI_CLIENT_METADATA_DOCUMENTS: McpClientMetadataDocuments = {
-	baseUrl: "https://pi.dev/oauth",
-	listsRedirectUrl: isClientMetadataDocumentCallback,
-};
+const PAOS_CLIENT = { clientName: APP_NAME };
 
-/** pi's client identity for sign-in and refresh. */
-const PI_CLIENT = { clientName: APP_NAME, clientMetadataDocuments: PI_CLIENT_METADATA_DOCUMENTS };
-
-/** `settings` for pi-mcp: a rebranded build would show up as pi with pi's documents, so `auto` registers. */
-function piSettings(settings: McpOAuthSettings): McpOAuthSettings {
-	const auto = (settings.clientRegistration ?? "auto") === "auto";
-	return auto && APP_NAME !== "pi" ? { ...settings, clientRegistration: "dcr" } : settings;
+/** Use dynamic client registration unless the server configuration supplies a client. */
+function paosSettings(settings: McpOAuthSettings): McpOAuthSettings {
+	return (settings.clientRegistration ?? "auto") === "auto" ? { ...settings, clientRegistration: "dcr" } : settings;
 }
 
-/** pi-mcp's `createMcpAuthProvider` with pi's client identity. */
+/** Create an MCP auth provider with the PAOS client identity. */
 export function createMcpAuthProvider(options: {
 	serverUrl: string;
 	store: McpOAuthServerStore;
 	settings: () => McpOAuthSettings;
 	onChallenge: (challenge: OAuthChallenge) => void;
 }): McpAuthProvider {
-	return createAuthProvider({ ...options, ...PI_CLIENT, settings: () => piSettings(options.settings()) });
+	return createAuthProvider({ ...options, ...PAOS_CLIENT, settings: () => paosSettings(options.settings()) });
 }
 
 export interface McpSignInPrompt {
@@ -213,16 +202,15 @@ export async function signInMcpServer(options: {
 	signal?: AbortSignal;
 }): Promise<void> {
 	const { serverUrl, store, challenge, prompt, signal } = options;
-	const settings = piSettings(options.settings);
+	const settings = paosSettings(options.settings);
 	const { callback, redirectUrl } = await listenForLoopbackSignIn({
 		serverUrl,
 		store,
 		settings,
-		clientMetadataDocuments: PI_CLIENT_METADATA_DOCUMENTS,
 		renderPage: renderCallbackPage,
 	});
 	try {
-		const signIn = { serverUrl, store, settings, redirectUrl, challenge, signal, ...PI_CLIENT };
+		const signIn = { serverUrl, store, settings, redirectUrl, challenge, signal, ...PAOS_CLIENT };
 		const authorization = await startMcpSignIn(signIn);
 		if (authorization.kind === "authorized") return;
 		prompt.showAuthorizationUrl(new URL(authorization.authorizationUrl));

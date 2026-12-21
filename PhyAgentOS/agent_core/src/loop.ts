@@ -403,7 +403,7 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 					keepRecentTokens: message.model.keepRecentTokens ?? 20000,
 				},
 				retry: { enabled: true },
-				enableInstallTelemetry: false,
+				enableProviderAttribution: false,
 				enableAnalytics: false,
 			},
 			{ projectTrusted: false },
@@ -701,7 +701,7 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 				});
 				const result = await resultPromise;
 				return {
-					content: toPiContent(result.content),
+					content: toPaosContent(result.content),
 					details: (result.details ?? {}) as JsonValue,
 					isError: result.is_error,
 				};
@@ -1605,7 +1605,7 @@ function toRuntimeMessage(message: HistoryMessage, model: Model<Api>): RuntimeMe
 	if (message.role === "user") {
 		const user: RuntimeUserMessage = {
 			role: "user",
-			content: message.content.map(toPiContentBlock),
+			content: message.content.map(toPaosContentBlock),
 			timestamp: message.timestamp,
 		};
 		return user;
@@ -1615,7 +1615,7 @@ function toRuntimeMessage(message: HistoryMessage, model: Model<Api>): RuntimeMe
 			role: "toolResult",
 			toolCallId: message.toolCallId,
 			toolName: message.toolName,
-			content: toPiContent(message.content),
+			content: toPaosContent(message.content),
 			isError: message.isError,
 			timestamp: message.timestamp,
 			...(message.details === undefined
@@ -1652,11 +1652,11 @@ function toRuntimeMessage(message: HistoryMessage, model: Model<Api>): RuntimeMe
 	throw new Error(`unsupported history role: ${message.role}`);
 }
 
-function toPiContent(content: ContentBlock[]): Array<TextContent | ImageContent> {
-	return content.map(toPiContentBlock);
+function toPaosContent(content: ContentBlock[]): Array<TextContent | ImageContent> {
+	return content.map(toPaosContentBlock);
 }
 
-function toPiContentBlock(block: ContentBlock): TextContent | ImageContent {
+function toPaosContentBlock(block: ContentBlock): TextContent | ImageContent {
 	return block.type === "text"
 		? { type: "text", text: block.text }
 		: { type: "image", data: block.data, mimeType: block.mimeType };

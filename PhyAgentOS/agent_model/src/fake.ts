@@ -1,4 +1,4 @@
-/** Conversion from PAOS fake-model scripts to pi-ai faux assistant messages. */
+/** Conversion from PAOS fake-model scripts to PAOS model runtime faux assistant messages. */
 
 import {
 	fauxAssistantMessage,

@@ -31,7 +31,7 @@ export interface PipeTransportOptions {
 }
 
 /**
- * MCP's stdio transport over a program that something else runs, for example on another machine through pi-env.
+ * MCP's stdio transport over a program that something else runs, for example on another machine through an external environment broker.
  * The transport closes when the program ends; a rejected `exited` that `close()` did not cause is reported as an
  * error first.
  */

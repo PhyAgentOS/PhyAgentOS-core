@@ -8,11 +8,11 @@ export function runClipboardCommand(
 ): Promise<Buffer | undefined> {
 	return new Promise((resolve) => {
 		// Clipboard writers can daemonize. Do not give them output pipes to retain.
-		// Detach on POSIX so the daemon leaves pi's process group and Ctrl+Z suspend
+		// Detach on POSIX so the daemon leaves paos's process group and Ctrl+Z suspend
 		// (SIGTSTP to the group) does not stop the clipboard owner (#11179).
 		// Run from / (the current drive root on Windows): clipboard tools ignore the cwd, and WSL cannot start
 		// Windows executables (powershell.exe) when the cwd's \\wsl.localhost\... path
-		// exceeds MAX_PATH (#11592). This also keeps daemons from pinning pi's cwd.
+		// exceeds MAX_PATH (#11592). This also keeps daemons from pinning paos's cwd.
 		const child = spawn(command, args, {
 			stdio: ["pipe", options?.input === undefined ? "pipe" : "ignore", "ignore"],
 			cwd: "/",

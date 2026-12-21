@@ -46,7 +46,7 @@ export const ModelPromptCacheSchema = object(
 	{ short: opt(PromptCacheLifetimeSchema), long: opt(PromptCacheLifetimeSchema) },
 	{
 		description:
-			"Best-effort prompt cache lifetime in seconds for the short and long retention tiers. Pi warms only tiers with a known lifetime.",
+			"Best-effort prompt cache lifetime in seconds for the short and long retention tiers. PAOS warms only tiers with a known lifetime.",
 	},
 );
 

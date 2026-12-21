@@ -21,9 +21,9 @@ export const VIRTUAL_MODULES: Record<string, unknown> = {
 	"@sinclair/typebox/value": bundledTypeboxValue,
 	"@paos/agent-core/runtime/agent": bundledAgentCore,
 	"@paos/agent-core/runtime/tui": bundledTerminalUi,
-	// Extensions resolve the pi-ai root to the compat entrypoint (a strict
+	// Extensions resolve the PAOS model runtime root to the compat entrypoint (a strict
 	// superset of the core entrypoint) plus TypeBox's Type, Static and TSchema:
-	// existing extensions using the old global API and pi-ai's former TypeBox
+	// existing extensions using the old global API and PAOS model runtime's former TypeBox
 	// re-exports keep working.
 	"@paos/agent-model/runtime/ai": bundledModelCompat,
 	"@paos/agent-model/runtime/ai/compat": bundledModelCompat,

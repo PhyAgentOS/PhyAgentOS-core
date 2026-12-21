@@ -20,9 +20,8 @@ npm run build:model
 npm run test -w @paos/agent-model
 ```
 
-## Upstream source
+## Third-party license
 
-Runtime source was migrated from `earendil-works/pi` commit
-`d4760131efe0740b9b7f7ad1f126734b96a011c0` into this package and is maintained
-as PAOS source. Its MIT license is retained in the Core package's
-`licenses/pi-LICENSE` and listed in the Core bundle's `THIRD_PARTY_NOTICES.txt`.
+The runtime includes MIT-licensed upstream source. Its copyright and permission
+notice is retained in the Core package's `licenses/pi-LICENSE` and reproduced in
+the Core bundle's `THIRD_PARTY_NOTICES.txt`.
