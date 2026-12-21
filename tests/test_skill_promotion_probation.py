@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,6 +14,8 @@ from pydantic import ValidationError
 from PhyAgentOS.agent.experience.contracts import (
     ExperienceAssessment,
     LineageOutcome,
+    RevisionOutcome,
+    RevisionProbation,
     ScopedLesson,
     SkillActivation,
     SkillWorkflowProposal,
@@ -617,6 +621,257 @@ class ProbationEvolutionTests(unittest.TestCase):
             len(self.store.list_events(event_type="revision_revert_failed")), 1
         )
         self.assertEqual(self.store.get_candidate(probation.candidate_id).status, "probation")
+
+    def test_retry_after_write_recovers_true_baseline_and_reverts_correctly(self) -> None:
+        manager = self.manager()
+        self.promote(manager)
+        candidate = self.store.list_candidates()[0]
+        probation = self.store.list_probations()[0]
+        revision_dir = (
+            self.workspace / ".paos" / "evolution" / "revisions" / "demo-workflow"
+        )
+        # Simulate a crash after the workspace write but before the probation row
+        # committed: the retry reads the promoted document as base.
+        write_info = manager._write_skill(candidate)
+        self.assertEqual(write_info["document_sha256"], document_sha256(self.workspace))
+        recovered = revision_dir / write_info["baseline_archive"]
+        self.assertEqual(recovered.read_text(encoding="utf-8"), SKILL_TEXT)
+        self.assertEqual(len(list(revision_dir.glob("r0-*.md"))), 1)
+        manager._start_probation(candidate, write_info)
+        self.assertEqual(len(self.store.list_probations()), 1)
+        self.assertEqual(
+            len(self.store.list_events(event_type="revision_probation_started")), 1
+        )
+        for index in range(2):
+            manager.record_episode_outcome(
+                self.probation_episode(f"retry-fail-{index}", verdict="failure")
+            )
+        skill_path = self.workspace / "skills" / "demo-workflow" / "SKILL.md"
+        self.assertEqual(skill_path.read_bytes(), SKILL_TEXT.encode("utf-8"))
+        self.assertEqual(self.store.get_probation(probation.probation_id).status, "reverted")
+
+    def test_retry_of_created_skill_recovers_created_baseline_and_reverts(self) -> None:
+        manager = self.manager()
+        new_name = "new-verified-skill"
+        for index in range(3):
+            manager.apply(
+                episode(f"create-retry-support-{index}", activations=[]).model_copy(
+                    update={"skill_document_sha256": None}
+                ),
+                success_assessment(
+                    skill_name=new_name,
+                    workflow_key="new-verified-workflow",
+                    operation="create",
+                ),
+            )
+        candidate = self.store.list_candidates()[0]
+        probation = self.store.list_probations()[0]
+        write_info = manager._write_skill(candidate)
+        self.assertEqual(write_info["baseline_kind"], "created")
+        self.assertIsNone(write_info["baseline_archive"])
+        manager._start_probation(candidate, write_info)
+        self.assertEqual(len(self.store.list_probations()), 1)
+        for index in range(2):
+            manager.record_episode_outcome(
+                self.probation_episode(f"create-retry-fail-{index}", verdict="failure", name=new_name)
+            )
+        workspace_skill = self.workspace / "skills" / new_name / "SKILL.md"
+        self.assertFalse(workspace_skill.exists())
+        self.assertEqual(self.store.get_probation(probation.probation_id).status, "reverted")
+
+    def test_retry_of_builtin_override_recovers_builtin_baseline(self) -> None:
+        manager = self.manager()
+        skill_name = "summarize"
+        info = manager.skills.resolve_skill(skill_name, require_available=False)
+        builtin_content = Path(info["path"]).read_text(encoding="utf-8")
+        builtin_activation = activation(
+            skill_name, source="builtin", content_sha256=sha256_text(builtin_content)
+        )
+        for index in range(3):
+            manager.apply(
+                episode(
+                    f"builtin-retry-support-{index}",
+                    skill=builtin_activation,
+                    document=sha256_text(builtin_content),
+                ),
+                success_assessment(skill_name=skill_name, workflow_key="summarize-verified"),
+            )
+        candidate = self.store.list_candidates()[0]
+        probation = self.store.list_probations()[0]
+        write_info = manager._write_skill(candidate)
+        self.assertEqual(write_info["baseline_kind"], "builtin")
+        revision_dir = self.workspace / ".paos" / "evolution" / "revisions" / skill_name
+        recovered = revision_dir / write_info["baseline_archive"]
+        self.assertEqual(recovered.read_text(encoding="utf-8"), builtin_content)
+        manager._start_probation(candidate, write_info)
+        for index in range(2):
+            item = episode(
+                f"builtin-retry-fail-{index}",
+                verdict="failure",
+                skill=activation(
+                    skill_name, content_sha256=document_sha256(self.workspace, skill_name)
+                ),
+                document=document_sha256(self.workspace, skill_name),
+            )
+            manager.record_episode_outcome(item)
+        workspace_skill = self.workspace / "skills" / skill_name / "SKILL.md"
+        self.assertFalse(workspace_skill.exists())
+        self.assertEqual(self.store.get_probation(probation.probation_id).status, "reverted")
+        loaded = SkillsLoader(self.workspace).resolve_skill(skill_name, require_available=False)
+        self.assertEqual(loaded["source"], "builtin")
+
+    def test_create_probation_is_idempotent_for_a_decided_row(self) -> None:
+        manager = self.manager()
+        self.promote(manager)
+        probation = self.store.list_probations()[0]
+        for index in range(3):
+            manager.record_episode_outcome(self.probation_episode(f"idem-{index}"))
+        decided = self.store.get_probation(probation.probation_id)
+        self.assertEqual(decided.status, "adopted")
+        again = self.store.create_probation(decided)
+        self.assertEqual(again.status, "adopted")
+        self.assertEqual(len(self.store.list_probations()), 1)
+        self.assertEqual(
+            len(self.store.list_events(event_type="revision_probation_started")), 1
+        )
+
+    def test_both_hashes_missing_is_not_attributed(self) -> None:
+        manager = self.manager()
+        self.promote(manager)
+        probation = self.store.list_probations()[0]
+        supporting = SkillActivation(
+            activation_id="activation_supporting",
+            skill_name="demo-workflow",
+            role="supporting",
+            source="workspace",
+            content_sha256=document_sha256(self.workspace),
+        )
+        item = episode("no-primary", activations=[supporting]).model_copy(
+            update={"skill_document_sha256": None}
+        )
+        manager.record_episode_outcome(item)
+        self.assertEqual(self.store.list_revision_outcomes(probation.probation_id), [])
+        self.assertEqual(self.store.get_probation(probation.probation_id).status, "probation")
+
+    def test_installed_source_different_digest_is_not_attributed(self) -> None:
+        manager = self.manager()
+        self.promote(manager)
+        probation = self.store.list_probations()[0]
+        item = episode(
+            "installed-shadow",
+            skill=activation(source="installed", content_sha256=sha256_text(SKILL_TEXT)),
+        ).model_copy(update={"skill_document_sha256": None})
+        manager.record_episode_outcome(item)
+        self.assertEqual(self.store.list_revision_outcomes(probation.probation_id), [])
+        self.assertEqual(self.store.get_probation(probation.probation_id).status, "probation")
+
+    def test_both_thresholds_met_in_window_success_wins(self) -> None:
+        manager = self.manager(
+            probation_min_successes=2, probation_max_failures=2, probation_window_episodes=10
+        )
+        self.promote(manager)
+        probation = self.store.list_probations()[0]
+        for root, kind in (("seed-s1", "success"), ("seed-s2", "success"), ("seed-f1", "failure")):
+            self.store.record_revision_outcome(
+                RevisionOutcome(
+                    probation_id=probation.probation_id,
+                    episode_id=f"episode_{root}",
+                    root_task_id=root,
+                    outcome=kind,
+                )
+            )
+        self.assertEqual(self.store.get_probation(probation.probation_id).status, "probation")
+        manager.record_episode_outcome(
+            self.probation_episode("deciding-failure", verdict="failure")
+        )
+        stored = self.store.get_probation(probation.probation_id)
+        self.assertEqual(stored.status, "adopted")
+        self.assertEqual(len(self.store.list_events(event_type="revision_adopted")), 1)
+        self.assertEqual(len(self.store.list_events(event_type="revision_reverted")), 0)
+
+    def test_duplicate_delivery_does_not_refire_outcome_event(self) -> None:
+        manager = self.manager()
+        self.promote(manager)
+        probation = self.store.list_probations()[0]
+        first = self.probation_episode("dup-event", verdict="failure")
+        manager.record_episode_outcome(first)
+        created_at = self.store.list_revision_outcomes(probation.probation_id)[0].created_at
+        duplicate = first.model_copy(update={"episode_id": "episode_duplicate_delivery"})
+        manager.record_episode_outcome(duplicate)
+        self.assertEqual(
+            len(self.store.list_events(event_type="revision_outcome_recorded")), 1
+        )
+        outcomes = self.store.list_revision_outcomes(probation.probation_id)
+        self.assertEqual(len(outcomes), 1)
+        self.assertEqual(outcomes[0].created_at, created_at)
+
+    def test_old_schema_database_migrates_additively(self) -> None:
+        manager = self.manager()
+        self.promote(manager)
+        candidate = self.store.list_candidates()[0]
+        old_record = json.loads(candidate.model_dump_json())
+        old_record.pop("probation_id", None)
+        old_record["status"] = "promoted"
+        with sqlite3.connect(self.store.path) as connection:
+            connection.execute(
+                "UPDATE skill_candidates SET record_json = ?, status = ? WHERE candidate_id = ?",
+                (json.dumps(old_record), "promoted", candidate.candidate_id),
+            )
+            connection.execute("DROP TABLE revision_probations")
+            connection.execute("DROP TABLE revision_outcomes")
+            connection.execute("DROP INDEX IF EXISTS probations_skill_status_idx")
+            connection.execute("DROP INDEX IF EXISTS revision_outcomes_recent_idx")
+            connection.commit()
+        reopened = ExperienceStore(self.workspace)
+        migrated = reopened.get_candidate(candidate.candidate_id)
+        self.assertIsNotNone(migrated)
+        self.assertIsNone(migrated.probation_id)
+        self.assertEqual(migrated.status, "promoted")
+        self.assertEqual(reopened.list_probations(), [])
+
+    def test_projection_refreshes_after_supersession(self) -> None:
+        manager = self.manager()
+        self.promote(manager)
+        sidecar = (
+            self.workspace / "skills" / "demo-workflow" / "references" / "LESSONS.md"
+        )
+        self.assertIn("Status: probation", sidecar.read_text(encoding="utf-8"))
+        skill_path = self.workspace / "skills" / "demo-workflow" / "SKILL.md"
+        skill_path.write_text(
+            skill_path.read_text(encoding="utf-8") + "\nHuman update during probation.\n",
+            encoding="utf-8",
+        )
+        manager._reconcile_probations("demo-workflow")
+        refreshed = sidecar.read_text(encoding="utf-8")
+        self.assertIn("Status: superseded", refreshed)
+        self.assertNotIn("Status: probation", refreshed)
+
+    def test_projection_caps_decided_probations(self) -> None:
+        manager = self.manager()
+        self.promote(manager)
+        open_probation = self.store.list_probations()[0]
+        for index in range(7):
+            decided = RevisionProbation(
+                probation_id=f"probation_decided_{index}",
+                candidate_id=f"candidate_decided_{index}",
+                skill_name="demo-workflow",
+                workflow_key="verified-demo-workflow",
+                target_revision=index + 2,
+                document_sha256=hashlib.sha256(f"doc-{index}".encode()).hexdigest(),
+                baseline_kind="workspace_revision",
+                status="adopted",
+                min_successes=3,
+                max_failures=2,
+                window_episodes=12,
+            )
+            self.store.create_probation(decided)
+        manager.write_lesson_projection("demo-workflow")
+        sidecar = (
+            self.workspace / "skills" / "demo-workflow" / "references" / "LESSONS.md"
+        ).read_text(encoding="utf-8")
+        self.assertEqual(sidecar.count("### probation_"), 6)
+        self.assertIn(f"### {open_probation.probation_id}", sidecar)
+        self.assertEqual(sidecar.count("### probation_decided_"), 5)
 
     def test_config_defaults_aliases_and_validation(self) -> None:
         config = AgentEvolutionConfig()

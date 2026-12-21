@@ -779,36 +779,50 @@ class ExperienceStore:
         return SkillCandidate.model_validate_json(row["record_json"]) if row else None
 
     def create_probation(self, probation: RevisionProbation) -> RevisionProbation:
+        """Insert a probation idempotently and return the committed row.
+
+        The id is deterministic in (candidate_id, document_sha256), so a retry after a
+        crash must reuse an existing row rather than raise IntegrityError or reset a
+        probation that another path already decided.
+        """
         with self._lock, self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            connection.execute(
-                "INSERT INTO revision_probations "
-                "(probation_id, candidate_id, skill_name, document_sha256, status, "
-                "record_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (
+            inserted = (
+                connection.execute(
+                    "INSERT OR IGNORE INTO revision_probations "
+                    "(probation_id, candidate_id, skill_name, document_sha256, status, "
+                    "record_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        probation.probation_id,
+                        probation.candidate_id,
+                        probation.skill_name,
+                        probation.document_sha256,
+                        probation.status,
+                        probation.model_dump_json(),
+                        probation.updated_at.isoformat(),
+                    ),
+                ).rowcount
+                > 0
+            )
+            if inserted:
+                self._event(
+                    connection,
+                    "revision_probation_started",
                     probation.probation_id,
-                    probation.candidate_id,
-                    probation.skill_name,
-                    probation.document_sha256,
-                    probation.status,
-                    probation.model_dump_json(),
-                    probation.updated_at.isoformat(),
-                ),
-            )
-            self._event(
-                connection,
-                "revision_probation_started",
-                probation.probation_id,
-                {
-                    "candidate_id": probation.candidate_id,
-                    "skill": probation.skill_name,
-                    "document_sha256": probation.document_sha256,
-                    "target_revision": probation.target_revision,
-                    "baseline_kind": probation.baseline_kind,
-                },
-            )
+                    {
+                        "candidate_id": probation.candidate_id,
+                        "skill": probation.skill_name,
+                        "document_sha256": probation.document_sha256,
+                        "target_revision": probation.target_revision,
+                        "baseline_kind": probation.baseline_kind,
+                    },
+                )
+            row = connection.execute(
+                "SELECT record_json FROM revision_probations WHERE probation_id = ?",
+                (probation.probation_id,),
+            ).fetchone()
             connection.commit()
-        return probation
+        return RevisionProbation.model_validate_json(row["record_json"])
 
     def get_probation(self, probation_id: str) -> RevisionProbation | None:
         with self._lock, self._connection() as connection:
@@ -858,6 +872,32 @@ class ExperienceStore:
             )
             self._event(connection, event_type, probation.probation_id, payload or {})
             connection.commit()
+
+    def claim_probation_transition(
+        self, probation: RevisionProbation, *, expected_status: str = "probation"
+    ) -> bool:
+        """Atomically move a probation to ``probation.status`` only if it is still expected.
+
+        The conditional UPDATE makes the adopt/revert decision a single winner even when
+        two processes share one workspace; the loser gets False and performs no side effects.
+        No audit event is written here — the caller records it after the transition succeeds.
+        """
+        probation.updated_at = utc_now()
+        with self._lock, self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rowcount = connection.execute(
+                "UPDATE revision_probations SET status = ?, record_json = ?, updated_at = ? "
+                "WHERE probation_id = ? AND status = ?",
+                (
+                    probation.status,
+                    probation.model_dump_json(),
+                    probation.updated_at.isoformat(),
+                    probation.probation_id,
+                    expected_status,
+                ),
+            ).rowcount
+            connection.commit()
+        return rowcount > 0
 
     def record_revision_outcome(self, outcome: RevisionOutcome) -> bool:
         """Persist one attributed outcome; each root task counts at most once."""

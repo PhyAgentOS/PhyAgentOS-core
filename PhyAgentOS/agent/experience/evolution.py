@@ -30,6 +30,7 @@ from PhyAgentOS.utils.atomic_file import atomic_write_bytes, atomic_write_text
 
 _MANAGED_START = "<!-- paos:learned-workflow:start -->"
 _MANAGED_END = "<!-- paos:learned-workflow:end -->"
+_PROJECTION_DECIDED_LIMIT = 5
 _SKILL_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _BANNED_CONTENT = (
     re.compile(r"https?://", re.IGNORECASE),
@@ -608,10 +609,19 @@ class SkillEvolutionManager:
         baseline_kind = "created"
         baseline_archive: str | None = None
         if workspace_path.exists():
-            digest = hashlib.sha256(base.encode("utf-8")).hexdigest()[:12]
-            baseline_kind = "workspace_revision"
-            baseline_archive = f"r{candidate.target_revision - 1}-{digest}.md"
-            atomic_write_text(revision_dir / baseline_archive, base)
+            if self.promotion_mode == "probation" and managed in base:
+                # A retry after the workspace write but before the probation row committed
+                # reads the promoted document as base. Re-archiving it would point the
+                # baseline at the promoted text and turn a later revert into a no-op, so
+                # recover the baseline archived by the first attempt.
+                baseline_kind, baseline_archive = self._recover_baseline(
+                    revision_dir, candidate.target_revision, managed
+                )
+            else:
+                baseline_kind = "workspace_revision"
+                digest = hashlib.sha256(base.encode("utf-8")).hexdigest()[:12]
+                baseline_archive = f"r{candidate.target_revision - 1}-{digest}.md"
+                atomic_write_text(revision_dir / baseline_archive, base)
         elif builtin_baseline is not None:
             digest = hashlib.sha256(builtin_baseline.encode("utf-8")).hexdigest()[:12]
             baseline_kind = "builtin"
@@ -644,6 +654,39 @@ class SkillEvolutionManager:
             "baseline_archive": baseline_archive,
         }
 
+    @staticmethod
+    def _recover_baseline(
+        revision_dir: Path, target_revision: int, managed: str
+    ) -> tuple[str, str | None]:
+        """Recover the (baseline_kind, baseline_archive) for a retry of a written revision.
+
+        The first attempt archives the true baseline before writing the promoted document,
+        so on retry that archive exists. A workspace archive that already contains this
+        revision's managed block is a polluted re-archive of the promoted text and is
+        excluded. A built-in override recovers its archived built-in baseline; a created
+        Skill has no baseline. Failing to recover a unique baseline blocks promotion rather
+        than risking a no-op revert.
+        """
+        workspace_matches: list[str] = []
+        builtin_matches: list[str] = []
+        if revision_dir.exists():
+            prefix = f"r{target_revision - 1}-"
+            for path in sorted(revision_dir.glob(prefix + "*.md")):
+                if managed not in path.read_text(encoding="utf-8"):
+                    workspace_matches.append(path.name)
+            builtin_matches = [
+                path.name for path in sorted(revision_dir.glob("baseline-builtin-*.md"))
+            ]
+        if len(workspace_matches) == 1:
+            return "workspace_revision", workspace_matches[0]
+        if len(workspace_matches) > 1:
+            raise SkillEvolutionError("cannot recover a unique pre-promotion baseline archive")
+        if len(builtin_matches) == 1:
+            return "builtin", builtin_matches[0]
+        if len(builtin_matches) > 1:
+            raise SkillEvolutionError("cannot recover a unique builtin baseline archive")
+        return "created", None
+
     def _start_probation(
         self, candidate: SkillCandidate, write_info: dict[str, Any]
     ) -> None:
@@ -664,12 +707,15 @@ class SkillEvolutionManager:
             max_failures=self.probation_max_failures,
             window_episodes=self.probation_window_episodes,
         )
-        self.store.create_probation(probation)
-        candidate.status = "probation"
+        # Idempotent: a retry reuses the committed probation (and its true baseline)
+        # instead of inserting a duplicate or resetting an already-decided revision.
+        probation = self.store.create_probation(probation)
         candidate.probation_id = probation.probation_id
         candidate.validation_errors = []
-        candidate.promoted_at = utc_now()
-        self.store.update_candidate(candidate, event_type="candidate_promoted")
+        if probation.status == "probation" and candidate.status != "probation":
+            candidate.status = "probation"
+            candidate.promoted_at = utc_now()
+            self.store.update_candidate(candidate, event_type="candidate_promoted")
         self.write_lesson_projection(candidate.proposal.skill_name)
 
     def record_episode_outcome(self, episode: TaskEpisode) -> None:
@@ -735,6 +781,7 @@ class SkillEvolutionManager:
         current_sha256: str | None = None
         if workspace_path.exists():
             current_sha256 = hashlib.sha256(workspace_path.read_bytes()).hexdigest()
+        superseded = False
         for probation in self.store.list_probations(skill_name=skill_name, status="probation"):
             if current_sha256 == probation.document_sha256:
                 continue
@@ -754,16 +801,21 @@ class SkillEvolutionManager:
             if candidate is not None and candidate.status == "probation":
                 candidate.status = "superseded"
                 self.store.update_candidate(candidate, event_type="candidate_superseded")
+            superseded = True
+        if superseded:
+            self.write_lesson_projection(skill_name)
 
     def _adopt_revision(
         self, probation: RevisionProbation, *, successes: int, failures: int
     ) -> None:
         probation.status = "adopted"
         probation.decided_at = utc_now()
-        self.store.update_probation(
-            probation,
-            event_type="revision_adopted",
-            payload={
+        if not self.store.claim_probation_transition(probation):
+            return
+        self.store.record_event(
+            "revision_adopted",
+            probation.probation_id,
+            {
                 "skill": probation.skill_name,
                 "document_sha256": probation.document_sha256,
                 "successes": successes,
@@ -783,6 +835,12 @@ class SkillEvolutionManager:
         skill_name = probation.skill_name
         workspace_path = self.workspace / "skills" / skill_name / "SKILL.md"
         revision_dir = self.revisions_dir / skill_name
+        # Claim the decision before touching the filesystem so two processes sharing a
+        # workspace cannot both revert; the loser performs no side effects.
+        probation.status = "reverted"
+        probation.decided_at = utc_now()
+        if not self.store.claim_probation_transition(probation):
+            return
         current: bytes | None = None
         restored_digest: str | None = None
         try:
@@ -823,13 +881,15 @@ class SkillEvolutionManager:
             self.store.record_event(
                 "revision_revert_failed", probation.probation_id, {"skill": skill_name}
             )
+            # The restore failed, so release the claim and keep the probation open.
+            probation.status = "probation"
+            probation.decided_at = None
+            self.store.claim_probation_transition(probation, expected_status="reverted")
             return
-        probation.status = "reverted"
-        probation.decided_at = utc_now()
-        self.store.update_probation(
-            probation,
-            event_type="revision_reverted",
-            payload={
+        self.store.record_event(
+            "revision_reverted",
+            probation.probation_id,
+            {
                 "skill": skill_name,
                 "document_sha256": probation.document_sha256,
                 "successes": successes,
@@ -1127,9 +1187,19 @@ class SkillEvolutionManager:
                     ]
                 )
         probations = self.store.list_probations(skill_name=skill_name)
-        if probations:
+        # list_probations is ordered by updated_at DESC. Keep every open probation plus
+        # the most recent decided entries so the projection does not grow unboundedly.
+        decided_seen = 0
+        selected: list[RevisionProbation] = []
+        for probation in probations:
+            if probation.status == "probation":
+                selected.append(probation)
+            elif decided_seen < _PROJECTION_DECIDED_LIMIT:
+                selected.append(probation)
+                decided_seen += 1
+        if selected:
             lines.extend(["", "## Revision Probation", ""])
-            for probation in probations:
+            for probation in selected:
                 successes, failures, total = self.store.revision_outcome_window(
                     probation.probation_id, probation.window_episodes
                 )
