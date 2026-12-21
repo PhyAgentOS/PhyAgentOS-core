@@ -43,6 +43,10 @@ class ExperienceCoordinator:
         min_lesson_episodes: int = 3,
         max_lessons_per_skill: int = 8,
         max_calls: int = 20,
+        promotion_mode: str = "guarded_auto",
+        probation_min_successes: int = 3,
+        probation_max_failures: int = 2,
+        probation_window_episodes: int = 12,
     ) -> None:
         self.workspace = Path(workspace).expanduser().resolve()
         self.store = ExperienceStore(self.workspace)
@@ -59,6 +63,10 @@ class ExperienceCoordinator:
             store=self.store,
             min_successful_episodes=min_successful_episodes,
             min_lesson_episodes=min_lesson_episodes,
+            promotion_mode=promotion_mode,
+            probation_min_successes=probation_min_successes,
+            probation_max_failures=probation_max_failures,
+            probation_window_episodes=probation_window_episodes,
         )
         if task_coordinator is not None:
             self.outcome_source = AgentTaskOutcomeSource(task_coordinator)
@@ -258,6 +266,14 @@ class ExperienceCoordinator:
                 {"outcome": assessment.outcome, "reusable": assessment.reusable},
             )
             scheduled_clusters = self.evolution.apply(episode, assessment)
+            try:
+                self.evolution.record_episode_outcome(episode)
+            except Exception as exc:
+                logger.warning(
+                    "Probation gate failed open for {}: error_type={}",
+                    root_task_id,
+                    type(exc).__name__,
+                )
             episode.processing_status = "processed"
             episode.processed_at = utc_now()
             self.store.update_episode(episode)

@@ -87,9 +87,12 @@ Verification Service 启动 readiness 等待为有界操作。服务不可用时
 |:----------|:-----|:-------|:-----------|
 | `enabled` | boolean | `true` | 启用经验反思与受控晋升；false 时显式 Skill 激活仍可用，演化故障不阻塞执行。 |
 | `scope` | literal | `verified_forge_lineage` | 消费有 semantic verdict 的 AgentTask lineage；持久化 literal 为兼容保持稳定。 |
-| `promotionMode` | literal | `guarded_auto` | 只允许经过门控验证的自动晋升。 |
+| `promotionMode` | literal | `guarded_auto` | `guarded_auto` 只允许经过门控验证的自动晋升（默认，行为不变）。`probation` 在晋升后增加回归门控：晋升 revision 进入 probation，并依据后续独立任务结果被采纳或自动回滚。 |
 | `minSuccessfulEpisodes` | integer | `3` | 相同候选晋升所需的独立成功 AgentTask 数，至少为 1。 |
 | `minLessonEpisodes` | integer | `3` | 聚类 Lesson 激活前所需的独立、工作流相关失败 AgentTask 数，至少为 1。 |
+| `probationMinSuccesses` | integer | `3` | 仅 probation 模式：窗口内采纳晋升 revision 所需的独立成功数，至少为 1。 |
+| `probationMaxFailures` | integer | `2` | 仅 probation 模式：窗口内触发自动回滚的失败数，至少为 1。 |
+| `probationWindowEpisodes` | integer | `12` | 仅 probation 模式：用于采纳/回滚决策的最近 outcome 滑动窗口大小，至少为 1。 |
 | `maxLessonsPerSkill` | integer | `8` | `activate_skill` 单次返回的 scoped lesson 上限，范围 `1..50`。 |
 | `maxEvolutionCallsPerRun` | integer | `20` | 独立于 verifier 的后台反思调用预算；0 表示代码层不限制。 |
 | `model` | string/null | `null` | null 时继承 verification model，再回退到 Agent 默认模型。 |
@@ -231,6 +234,9 @@ Instance 字段：`robotId`、`workspace` 必填；`enabled=true`；`profileName
       "promotionMode": "guarded_auto",
       "minSuccessfulEpisodes": 3,
       "minLessonEpisodes": 3,
+      "probationMinSuccesses": 3,
+      "probationMaxFailures": 2,
+      "probationWindowEpisodes": 12,
       "maxLessonsPerSkill": 8,
       "maxEvolutionCallsPerRun": 20,
       "model": null,

@@ -320,11 +320,52 @@ class SkillCandidate(ExperienceModel):
     proposal: SkillWorkflowProposal
     supporting_episode_ids: list[str] = Field(default_factory=list)
     status: Literal[
-        "collecting", "blocked", "promoted", "rejected"
+        "collecting",
+        "blocked",
+        "promoted",
+        "rejected",
+        "probation",
+        "adopted",
+        "reverted",
+        "superseded",
     ] = "collecting"
     blocked_by_lesson_ids: list[str] = Field(default_factory=list)
     target_revision: int = Field(default=1, ge=1)
     validation_errors: list[str] = Field(default_factory=list)
+    probation_id: str | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
     promoted_at: datetime | None = None
+
+
+class RevisionProbation(ExperienceModel):
+    """Post-promotion observation window for one exact Skill document revision."""
+
+    version: Literal["revision_probation_v1"] = "revision_probation_v1"
+    probation_id: str
+    candidate_id: str
+    skill_name: str = Field(pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+    workflow_key: str = Field(min_length=1, max_length=160)
+    target_revision: int = Field(ge=1)
+    document_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    baseline_kind: Literal["workspace_revision", "builtin", "created"]
+    baseline_archive: str | None = None
+    status: Literal["probation", "adopted", "reverted", "superseded"] = "probation"
+    min_successes: int = Field(ge=1)
+    max_failures: int = Field(ge=1)
+    window_episodes: int = Field(ge=1)
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+    decided_at: datetime | None = None
+
+
+class RevisionOutcome(ExperienceModel):
+    """One independent AgentTask outcome attributed to a probation revision."""
+
+    version: Literal["revision_outcome_v1"] = "revision_outcome_v1"
+    probation_id: str
+    episode_id: str
+    root_task_id: str
+    outcome: Literal["success", "failure"]
+    recovered: bool = False
+    created_at: datetime = Field(default_factory=utc_now)

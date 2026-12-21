@@ -90,9 +90,12 @@ Verification Service readiness is bounded. A non-`off` AgentTask is rejected whe
 |:-----------|:-----|:--------|:-----------------------|
 | `enabled` | boolean | `true` | Enables experience reflection and guarded promotion. Explicit Skill activation remains available when false; evolution failures do not block execution. |
 | `scope` | literal | `verified_forge_lineage` | Consumes AgentTask lineages with semantic verdicts; the persisted literal remains stable for compatibility. |
-| `promotionMode` | literal | `guarded_auto` | Allows only validated, guarded automatic promotion. |
+| `promotionMode` | literal | `guarded_auto` | `guarded_auto` allows only validated, guarded automatic promotion (default, unchanged). `probation` adds a post-promotion regression gate: promoted revisions enter probation and are adopted or auto-reverted from later independent task outcomes. |
 | `minSuccessfulEpisodes` | integer | `3` | Independent successful AgentTasks required for one candidate; at least 1. |
 | `minLessonEpisodes` | integer | `3` | Independent workflow-related failed AgentTasks required before a clustered Lesson can activate; at least 1. |
+| `probationMinSuccesses` | integer | `3` | Probation mode only: independent successes within the window that adopt a promoted revision; at least 1. |
+| `probationMaxFailures` | integer | `2` | Probation mode only: failures within the window that auto-revert a promoted revision; at least 1. |
+| `probationWindowEpisodes` | integer | `12` | Probation mode only: sliding window of most recent outcomes used for adopt/revert decisions; at least 1. |
 | `maxLessonsPerSkill` | integer | `8` | Scoped lessons returned by one `activate_skill` call; range `1..50`. |
 | `maxEvolutionCallsPerRun` | integer | `20` | Background reflection budget, separate from verifier calls; zero disables the code-level limit. |
 | `model` | string/null | `null` | Inherits the verification model, then the Agent default model. |
@@ -238,6 +241,9 @@ must still be started explicitly.
       "promotionMode": "guarded_auto",
       "minSuccessfulEpisodes": 3,
       "minLessonEpisodes": 3,
+      "probationMinSuccesses": 3,
+      "probationMaxFailures": 2,
+      "probationWindowEpisodes": 12,
       "maxLessonsPerSkill": 8,
       "maxEvolutionCallsPerRun": 20,
       "model": null,

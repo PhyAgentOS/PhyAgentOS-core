@@ -2,6 +2,12 @@
 
 All notable changes to PhyAgentOS are documented here. Categories follow Keep a Changelog.
 
+## [Unreleased]
+
+### Added
+
+- Opt-in `agents.evolution.promotionMode="probation"`: promoted Skill revisions enter a canary probation and are adopted after `probationMinSuccesses` independent successes or auto-reverted to the archived baseline after `probationMaxFailures` failures within a `probationWindowEpisodes` sliding window. Outcomes are attributed by document digest, counted once per root task, and the gate fails open. The default `guarded_auto` behavior is unchanged. [Skill evolution](docs/en/05-agent-experience-and-skill-evolution.md#opt-in-probation-canary-mode)
+
 ## [v1.2.0] - 2026-11-22
 
 DeepSeek Harness integration, benchmark policies and runtime recovery.

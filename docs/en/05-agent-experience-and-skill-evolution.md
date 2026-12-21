@@ -166,6 +166,21 @@ New Skills are written to `workspace/skills/<name>/SKILL.md` with `always: false
 
 Built-in Skills are never modified in place. Their baseline is archived, copied into a workspace override, forced to non-always-on behavior, and then given the managed block. Writes are atomic, old workspace revisions are archived, the Skill is reloaded from workspace, and any failure rolls back the prior file.
 
+### Opt-in probation (canary) mode
+
+`promotionMode` defaults to `guarded_auto`, which keeps the behavior above byte-for-byte. Setting `promotionMode="probation"` adds a post-promotion regression gate without changing the promotion rules themselves:
+
+- A promoted revision enters `probation` instead of `promoted`. The candidate and a `RevisionProbation` record both reference the promoted document digest and the archived baseline.
+- Later independent AgentTask episodes are attributed to the revision they actually used, via the episode's `skill_document_sha256` (falling back to the primary activation content digest). Only terminal `success` or `failure`/`replan_required` outcomes count; `inconclusive` and unknown verdicts are ignored.
+- Support is unique on `(probation_id, root_task_id)`, so a replayed or duplicated task counts once.
+- Decisions use a sliding window of the most recent `probationWindowEpisodes` outcomes. `probationMinSuccesses` independent successes adopt the revision (`adopted`); `probationMaxFailures` failures within the window revert it (`reverted`). Older outcomes stay in the ledger but leave the decision window.
+- A recovered success (a failed attempt followed by final success) counts as a success and is flagged `recovered`.
+- Revert restores the archived baseline byte-for-byte for a workspace revision, or removes the workspace override for a built-in/created Skill so the built-in baseline (or absence) re-resolves. The probation content is archived first, the restored document is reloaded and validated, and a `revision_reverted` event records the restored digest. Statistics are retained. If the restore write or reload fails, the current document is restored, a `revision_revert_failed` event is recorded, and the probation stays open.
+- Only one probation may be open per Skill; a new promotion is deferred (`candidate_promotion_deferred`) until it resolves. If the workspace document is edited or removed during probation, the probation closes as `superseded` and future promotions are unblocked.
+- The gate is fail-open: the coordinator wraps it after `apply`, so an internal exception is logged and never changes the task outcome or the reflection job. Budget exhaustion defers the job rather than failing it.
+
+Thresholds (camelCase aliases, each ≥ 1): `probationMinSuccesses` (default 3), `probationMaxFailures` (default 2), `probationWindowEpisodes` (default 12).
+
 ## 9. Persistence and projections
 
 ```text
@@ -178,15 +193,15 @@ Built-in Skills are never modified in place. Their baseline is archived, copied 
 └── references/LESSONS.md
 ```
 
-`experience.sqlite3` is the source of truth and uses SQLite WAL. It stores bindings, episodes, reflection jobs, observations, clusters, unique AgentTask support, cluster jobs, scoped Lessons, candidates, events, and migration metadata.
+`experience.sqlite3` is the source of truth and uses SQLite WAL. It stores bindings, episodes, reflection jobs, observations, clusters, unique AgentTask support, cluster jobs, scoped Lessons, candidates, revision probations, revision outcomes, events, and migration metadata.
 
-`references/LESSONS.md` is generated atomically for review. It separates active/historical Lessons from collecting/blocked clusters and reports independent support and validation state. Manual edits to this projection are not authoritative.
+`references/LESSONS.md` is generated atomically for review. It separates active/historical Lessons from collecting/blocked clusters and reports independent support and validation state. In probation mode it also appends a `Revision Probation` section per Skill with each probation's status, revision, document digest, independent success/failure counts, and observed window. Manual edits to this projection are not authoritative.
 
 The root `LESSONS.md` is preserved. On first evolution startup, legacy `- Lesson:` entries are imported once as inactive, unbound records. While evolution is enabled, the root file is neither global Agent context nor Forge Verifier input. Pre-cluster active database Lessons are also deactivated and must be reconstructed from known source roots, synthesized, and validated before reactivation. Disabling evolution restores the former global Agent-context, verifier-input, and verifier-append behavior without deleting evolution data.
 
 ## 10. Observability and extension
 
-Structured events include episode creation, assessment completion, eligibility rejection, observation clustering, cluster support/block/activation, Lesson supersession/retirement, candidate support/block/promotion, validation rejection, budget deferral, built-in baseline archive, and revision rollback. Operational logs use IDs and bounded summaries rather than raw sensitive values.
+Structured events include episode creation, assessment completion, eligibility rejection, observation clustering, cluster support/block/activation, Lesson supersession/retirement, candidate support/block/promotion, validation rejection, budget deferral, built-in baseline archive, and revision rollback. Probation mode adds probation start/adopt/revert/supersede, revision outcome recording, candidate promotion deferral/supersession/adoption/reversion, and revert failure. Operational logs use IDs and bounded summaries rather than raw sensitive values.
 
 To add another trusted task outcome provider:
 

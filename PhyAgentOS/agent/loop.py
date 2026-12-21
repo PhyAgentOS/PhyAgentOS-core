@@ -144,6 +144,10 @@ class AgentLoop:
                     min_lesson_episodes=evolution_config.min_lesson_episodes,
                     max_lessons_per_skill=evolution_config.max_lessons_per_skill,
                     max_calls=evolution_config.max_evolution_calls_per_run,
+                    promotion_mode=evolution_config.promotion_mode,
+                    probation_min_successes=evolution_config.probation_min_successes,
+                    probation_max_failures=evolution_config.probation_max_failures,
+                    probation_window_episodes=evolution_config.probation_window_episodes,
                 )
             except Exception as exc:
                 logger.warning(

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 import yaml
 
@@ -16,6 +16,8 @@ from PhyAgentOS.agent.experience.contracts import (
     LessonAbstractionValidation,
     LessonCluster,
     LessonProposal,
+    RevisionOutcome,
+    RevisionProbation,
     ScopedLesson,
     SkillCandidate,
     SkillWorkflowProposal,
@@ -24,7 +26,7 @@ from PhyAgentOS.agent.experience.contracts import (
 )
 from PhyAgentOS.agent.experience.store import ExperienceStore
 from PhyAgentOS.agent.skills import SkillsLoader
-from PhyAgentOS.utils.atomic_file import atomic_write_text
+from PhyAgentOS.utils.atomic_file import atomic_write_bytes, atomic_write_text
 
 _MANAGED_START = "<!-- paos:learned-workflow:start -->"
 _MANAGED_END = "<!-- paos:learned-workflow:end -->"
@@ -73,11 +75,21 @@ class SkillEvolutionManager:
         store: ExperienceStore,
         min_successful_episodes: int = 3,
         min_lesson_episodes: int = 3,
+        promotion_mode: str = "guarded_auto",
+        probation_min_successes: int = 3,
+        probation_max_failures: int = 2,
+        probation_window_episodes: int = 12,
     ) -> None:
+        if promotion_mode not in {"guarded_auto", "probation"}:
+            raise ValueError(f"unknown promotion mode: {promotion_mode}")
         self.workspace = Path(workspace).expanduser().resolve()
         self.store = store
         self.min_successful_episodes = max(1, int(min_successful_episodes))
         self.min_lesson_episodes = max(1, int(min_lesson_episodes))
+        self.promotion_mode = promotion_mode
+        self.probation_min_successes = max(1, int(probation_min_successes))
+        self.probation_max_failures = max(1, int(probation_max_failures))
+        self.probation_window_episodes = max(1, int(probation_window_episodes))
         self.skills = SkillsLoader(self.workspace)
         self.revisions_dir = self.workspace / ".paos" / "evolution" / "revisions"
 
@@ -516,8 +528,19 @@ class SkillEvolutionManager:
             candidate.status = "blocked"
             self.store.update_candidate(candidate, event_type="candidate_blocked")
             return
+        if self.promotion_mode == "probation":
+            self._reconcile_probations(candidate.proposal.skill_name)
+            if self.store.list_probations(
+                skill_name=candidate.proposal.skill_name, status="probation"
+            ):
+                self.store.record_event(
+                    "candidate_promotion_deferred",
+                    candidate.candidate_id,
+                    {"skill": candidate.proposal.skill_name, "reason": "probation_open"},
+                )
+                return
         try:
-            self._write_skill(candidate)
+            write_info = self._write_skill(candidate)
         except Exception as exc:
             candidate.status = "blocked"
             candidate.validation_errors = [
@@ -528,6 +551,9 @@ class SkillEvolutionManager:
         self._bind_unbound_lessons(
             candidate.proposal.skill_name, candidate.proposal.workflow_key
         )
+        if self.promotion_mode == "probation":
+            self._start_probation(candidate, write_info)
+            return
         candidate.status = "promoted"
         candidate.validation_errors = []
         candidate.promoted_at = utc_now()
@@ -554,7 +580,7 @@ class SkillEvolutionManager:
         self._bind_unbound_clusters(skill_name, workflow_key)
         self.write_lesson_projection(skill_name)
 
-    def _write_skill(self, candidate: SkillCandidate) -> None:
+    def _write_skill(self, candidate: SkillCandidate) -> dict[str, Any]:
         proposal = candidate.proposal
         self._validate_proposal_content(proposal)
         info = self.skills.resolve_skill(proposal.skill_name, require_available=False)
@@ -579,16 +605,18 @@ class SkillEvolutionManager:
         self._validate_skill_document(updated, proposal.skill_name)
 
         revision_dir = self.revisions_dir / proposal.skill_name
+        baseline_kind = "created"
+        baseline_archive: str | None = None
         if workspace_path.exists():
             digest = hashlib.sha256(base.encode("utf-8")).hexdigest()[:12]
-            atomic_write_text(
-                revision_dir / f"r{candidate.target_revision - 1}-{digest}.md", base
-            )
+            baseline_kind = "workspace_revision"
+            baseline_archive = f"r{candidate.target_revision - 1}-{digest}.md"
+            atomic_write_text(revision_dir / baseline_archive, base)
         elif builtin_baseline is not None:
             digest = hashlib.sha256(builtin_baseline.encode("utf-8")).hexdigest()[:12]
-            atomic_write_text(
-                revision_dir / f"baseline-builtin-{digest}.md", builtin_baseline
-            )
+            baseline_kind = "builtin"
+            baseline_archive = f"baseline-builtin-{digest}.md"
+            atomic_write_text(revision_dir / baseline_archive, builtin_baseline)
             self.store.record_event(
                 "builtin_baseline_archived",
                 candidate.candidate_id,
@@ -610,6 +638,211 @@ class SkillEvolutionManager:
                 workspace_path.unlink(missing_ok=True)
             self.store.record_event("revision_rolled_back", candidate.candidate_id)
             raise
+        return {
+            "document_sha256": hashlib.sha256(updated.encode("utf-8")).hexdigest(),
+            "baseline_kind": baseline_kind,
+            "baseline_archive": baseline_archive,
+        }
+
+    def _start_probation(
+        self, candidate: SkillCandidate, write_info: dict[str, Any]
+    ) -> None:
+        document_sha256 = write_info["document_sha256"]
+        probation = RevisionProbation(
+            probation_id="probation_"
+            + hashlib.sha256(
+                f"{candidate.candidate_id}\n{document_sha256}".encode("utf-8")
+            ).hexdigest()[:20],
+            candidate_id=candidate.candidate_id,
+            skill_name=candidate.proposal.skill_name,
+            workflow_key=candidate.proposal.workflow_key,
+            target_revision=candidate.target_revision,
+            document_sha256=document_sha256,
+            baseline_kind=write_info["baseline_kind"],
+            baseline_archive=write_info["baseline_archive"],
+            min_successes=self.probation_min_successes,
+            max_failures=self.probation_max_failures,
+            window_episodes=self.probation_window_episodes,
+        )
+        self.store.create_probation(probation)
+        candidate.status = "probation"
+        candidate.probation_id = probation.probation_id
+        candidate.validation_errors = []
+        candidate.promoted_at = utc_now()
+        self.store.update_candidate(candidate, event_type="candidate_promoted")
+        self.write_lesson_projection(candidate.proposal.skill_name)
+
+    def record_episode_outcome(self, episode: TaskEpisode) -> None:
+        """Attribute one terminal episode to the probation revision it actually used.
+
+        Only the opt-in probation mode consumes outcomes; guarded_auto is a no-op.
+        The caller wraps this gate fail-open so it never changes a task result.
+        """
+        if self.promotion_mode != "probation":
+            return
+        primary = episode.primary_skill
+        if primary is None:
+            return
+        self._reconcile_probations(primary)
+        document_sha256 = episode.skill_document_sha256
+        if document_sha256 is None:
+            activation = next(
+                (item for item in episode.skill_activations if item.role == "primary"),
+                None,
+            )
+            document_sha256 = activation.content_sha256 if activation is not None else None
+        if document_sha256 is None:
+            return
+        probation = next(
+            (
+                item
+                for item in self.store.list_probations(skill_name=primary, status="probation")
+                if item.document_sha256 == document_sha256
+            ),
+            None,
+        )
+        if probation is None:
+            return
+        outcome = episode.outcome
+        if outcome.successful:
+            kind = "success"
+        elif outcome.final_verdict in {"failure", "replan_required"}:
+            kind = "failure"
+        else:
+            return
+        recorded = self.store.record_revision_outcome(
+            RevisionOutcome(
+                probation_id=probation.probation_id,
+                episode_id=episode.episode_id,
+                root_task_id=episode.root_task_id,
+                outcome=kind,
+                recovered=outcome.has_failed_attempt,
+            )
+        )
+        if not recorded:
+            return
+        successes, failures, _ = self.store.revision_outcome_window(
+            probation.probation_id, probation.window_episodes
+        )
+        if successes >= probation.min_successes:
+            self._adopt_revision(probation, successes=successes, failures=failures)
+        elif failures >= probation.max_failures:
+            self._revert_revision(probation, successes=successes, failures=failures)
+
+    def _reconcile_probations(self, skill_name: str) -> None:
+        """Close probations whose promoted document is no longer the live workspace text."""
+        workspace_path = self.workspace / "skills" / skill_name / "SKILL.md"
+        current_sha256: str | None = None
+        if workspace_path.exists():
+            current_sha256 = hashlib.sha256(workspace_path.read_bytes()).hexdigest()
+        for probation in self.store.list_probations(skill_name=skill_name, status="probation"):
+            if current_sha256 == probation.document_sha256:
+                continue
+            reason = (
+                "workspace_document_removed"
+                if current_sha256 is None
+                else "workspace_document_changed"
+            )
+            probation.status = "superseded"
+            probation.decided_at = utc_now()
+            self.store.update_probation(
+                probation,
+                event_type="revision_probation_superseded",
+                payload={"skill": skill_name, "reason": reason},
+            )
+            candidate = self.store.get_candidate(probation.candidate_id)
+            if candidate is not None and candidate.status == "probation":
+                candidate.status = "superseded"
+                self.store.update_candidate(candidate, event_type="candidate_superseded")
+
+    def _adopt_revision(
+        self, probation: RevisionProbation, *, successes: int, failures: int
+    ) -> None:
+        probation.status = "adopted"
+        probation.decided_at = utc_now()
+        self.store.update_probation(
+            probation,
+            event_type="revision_adopted",
+            payload={
+                "skill": probation.skill_name,
+                "document_sha256": probation.document_sha256,
+                "successes": successes,
+                "failures": failures,
+            },
+        )
+        candidate = self.store.get_candidate(probation.candidate_id)
+        if candidate is not None:
+            candidate.status = "adopted"
+            self.store.update_candidate(candidate, event_type="candidate_adopted")
+        self.write_lesson_projection(probation.skill_name)
+
+    def _revert_revision(
+        self, probation: RevisionProbation, *, successes: int, failures: int
+    ) -> None:
+        """Restore the archived pre-promotion baseline and keep statistics for reflection."""
+        skill_name = probation.skill_name
+        workspace_path = self.workspace / "skills" / skill_name / "SKILL.md"
+        revision_dir = self.revisions_dir / skill_name
+        current: bytes | None = None
+        restored_digest: str | None = None
+        try:
+            if workspace_path.exists():
+                current = workspace_path.read_bytes()
+                digest = hashlib.sha256(current).hexdigest()[:12]
+                atomic_write_bytes(
+                    revision_dir / f"r{probation.target_revision}-{digest}.md", current
+                )
+            if probation.baseline_kind == "workspace_revision":
+                if not probation.baseline_archive:
+                    raise SkillEvolutionError("probation baseline archive is missing")
+                baseline = (revision_dir / probation.baseline_archive).read_bytes()
+                atomic_write_bytes(workspace_path, baseline)
+                loaded = SkillsLoader(self.workspace).resolve_skill(
+                    skill_name, require_available=False
+                )
+                if loaded is None or Path(loaded["path"]).resolve() != workspace_path.resolve():
+                    raise SkillEvolutionError("reverted Skill cannot be reloaded from workspace")
+                restored_digest = hashlib.sha256(baseline).hexdigest()
+            else:
+                workspace_path.unlink(missing_ok=True)
+                loaded = SkillsLoader(self.workspace).resolve_skill(
+                    skill_name, require_available=False
+                )
+                if probation.baseline_kind == "builtin":
+                    if loaded is None or loaded["source"] != "builtin":
+                        raise SkillEvolutionError(
+                            "reverted Skill cannot be reloaded from the builtin baseline"
+                        )
+                elif loaded is not None and loaded["source"] == "workspace":
+                    raise SkillEvolutionError("reverted Skill still resolves from workspace")
+        except BaseException:
+            if current is not None:
+                atomic_write_bytes(workspace_path, current)
+            else:
+                workspace_path.unlink(missing_ok=True)
+            self.store.record_event(
+                "revision_revert_failed", probation.probation_id, {"skill": skill_name}
+            )
+            return
+        probation.status = "reverted"
+        probation.decided_at = utc_now()
+        self.store.update_probation(
+            probation,
+            event_type="revision_reverted",
+            payload={
+                "skill": skill_name,
+                "document_sha256": probation.document_sha256,
+                "successes": successes,
+                "failures": failures,
+                "baseline_kind": probation.baseline_kind,
+                "restored_sha256": restored_digest,
+            },
+        )
+        candidate = self.store.get_candidate(probation.candidate_id)
+        if candidate is not None:
+            candidate.status = "reverted"
+            self.store.update_candidate(candidate, event_type="candidate_reverted")
+        self.write_lesson_projection(skill_name)
 
     @staticmethod
     def _new_skill_base(proposal: SkillWorkflowProposal) -> str:
@@ -890,6 +1123,26 @@ class SkillEvolutionManager:
                         "- Independent support: "
                         f"{len(cluster.supporting_root_task_ids)}/{self.min_lesson_episodes}",
                         f"- Validation: {'; '.join(cluster.validation_errors) or 'pending'}",
+                        "",
+                    ]
+                )
+        probations = self.store.list_probations(skill_name=skill_name)
+        if probations:
+            lines.extend(["", "## Revision Probation", ""])
+            for probation in probations:
+                successes, failures, total = self.store.revision_outcome_window(
+                    probation.probation_id, probation.window_episodes
+                )
+                lines.extend(
+                    [
+                        f"### {probation.probation_id}",
+                        "",
+                        f"- Status: {probation.status}",
+                        f"- Revision: r{probation.target_revision}",
+                        f"- Document: {probation.document_sha256[:12]}",
+                        f"- Independent successes: {successes}/{probation.min_successes}",
+                        f"- Independent failures: {failures}/{probation.max_failures}",
+                        f"- Observed window: {total}/{probation.window_episodes} recent episodes",
                         "",
                     ]
                 )
