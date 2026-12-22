@@ -76,6 +76,7 @@ class MockGateway:
     """Small in-memory Gateway contract; no hardware and no real network."""
 
     def __init__(self) -> None:
+        self.identity = "gw_test"
         self.specs = {
             "demo.query": _query_spec(),
             "demo.action": _action_spec(),
@@ -120,7 +121,7 @@ class MockGateway:
         if request.method == "GET" and path == "/tools":
             return _ok(
                 {
-                    "gateway_identity": "gw_test",
+                    "gateway_identity": self.identity,
                     "tools": list(self.specs.values()),
                 }
             )
@@ -1613,3 +1614,193 @@ async def test_runtime_drift_during_approval_blocks_dispatch(tmp_path: Path) -> 
         assert env.ops.coordinator.get_task(task_id).execution_records == []
     finally:
         await env.close()
+
+
+@pytest.fixture
+async def action_env(tmp_path: Path):
+    env = Env(tmp_path, MockGateway())
+    env.ops.action_observation_timeout_s = 0
+    try:
+        yield env
+    finally:
+        await env.close()
+
+
+async def _start_demo_action(env: Env, task_id: str) -> Any:
+    return await _call(
+        env,
+        "forge_tool_start_action",
+        {"task_id": task_id, "tool_id": "demo.action", "arguments": {}},
+    )
+
+
+@pytest.mark.parametrize("loss", ["timeout", "lost_response"])
+async def test_unresolved_action_blocks_new_task_after_restart(
+    tmp_path: Path, action_env: Env, loss: str
+) -> None:
+    env = action_env
+    task_id = await _create_task(env)
+    env.gateway.action_behavior = loss
+    await _start_demo_action(env, task_id)
+    failed = await env.ops.coordinator.finalize_task(task_id)
+    assert failed.status == AgentTaskStatus.FAILED
+    record = failed.execution_records[0]
+    assert record.status == "unknown" and not record.terminal
+
+    other = Env(tmp_path, env.gateway, origin_session_key="another_conversation")
+    try:
+        blocked = await _call(other, "forge_task_create", {"task_description": "retry"})
+        assert blocked.is_error and "unresolved" in blocked.content[0]["text"]
+        assert len(_posts(env.gateway)) == 1
+        if record.invocation_id:
+            env.gateway.invocations[record.invocation_id]["phase"] = "running"
+            await env.ops.reconcile()
+            blocked = await _call(other, "forge_task_create", {"task_description": "retry"})
+            assert blocked.is_error
+            env.gateway.invocations[record.invocation_id]["phase"] = "cancelled"
+            await env.ops.coordinator.read_action(task_id, record.invocation_id)
+            assert not env.invocations and not env.bindings
+        else:
+            # An explicitly replaced generation has a different invocation namespace.
+            other.runtime.runtime_instance_id = "new_runtime"
+        await _create_task(other)
+    finally:
+        await other.close()
+
+
+@pytest.mark.parametrize("finalize_first", [False, True])
+async def test_cancel_unknown_action_with_remote_identity(
+    action_env: Env, finalize_first: bool
+) -> None:
+    env = action_env
+    task_id = await _create_task(env)
+    env.gateway.action_behavior = "lost_response"
+    result = await _start_demo_action(env, task_id)
+    invocation_id = result.details["invocation_id"]
+    if finalize_first:
+        await env.ops.coordinator.finalize_task(task_id)
+    task = await env.ops.coordinator.cancel_task(task_id)
+    assert _posts(env.gateway)[-1][1] == f"/invocations/{invocation_id}/cancel"
+    assert task.status == (AgentTaskStatus.FAILED if finalize_first else AgentTaskStatus.CANCELLING)
+    assert not task.execution_records[0].terminal
+    assert invocation_id in env.invocations and task.binding_id in env.bindings
+
+
+async def test_replacement_runtime_cannot_read_or_cancel_old_invocation(
+    tmp_path: Path, action_env: Env
+) -> None:
+    task_id = await _create_task(action_env)
+    started = await _start_demo_action(action_env, task_id)
+    invocation_id = started.details["invocation_id"]
+    other = Env(tmp_path, MockGateway())
+    other.runtime.runtime_instance_id = "replacement"
+    assert other.gateway._invocation("action") == invocation_id
+    try:
+        assert (await other.ops.reconcile()).unresolved
+        before = len(other.gateway.requests)
+        for operation in ("forge_tool_action_status", "forge_tool_action_result", "forge_tool_cancel_action"):
+            result = await _call(other, operation, {"task_id": task_id, "invocation_id": invocation_id})
+            assert result.is_error
+        assert (await _call(other, "forge_task_cancel", {"task_id": task_id})).is_error
+        assert len(other.gateway.requests) == before
+        assert action_env.ops.coordinator.get_task(task_id).execution_records[0].status == "accepted"
+    finally:
+        await other.close()
+
+
+async def test_live_gateway_drift_blocks_dispatch_until_identity_recovers(action_env: Env) -> None:
+    env = action_env
+    task_id = await _create_task(env)
+    env.gateway.identity = "replacement"
+    assert any("identity changed" in item for item in (await env.ops.reconcile()).unresolved)
+    assert (await _start_demo_action(env, task_id)).is_error
+    assert not _posts(env.gateway)
+    assert not env.ops.coordinator.get_task(task_id).execution_records
+    env.gateway.identity = env.runtime.gateway_identity
+    assert not (await _start_demo_action(env, task_id)).is_error
+    env.gateway.identity = "replacement"
+    assert (await _call(env, "forge_task_cancel", {"task_id": task_id})).is_error
+    assert len(_posts(env.gateway)) == 1
+
+
+@pytest.mark.parametrize("mode", ["status", "result", "completed", "recover"])
+async def test_foreign_invocation_evidence_never_releases_action(
+    action_env: Env, mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = action_env
+    task_id = await _create_task(env)
+    invocation_id = (await _start_demo_action(env, task_id)).details["invocation_id"]
+    env.gateway.invocations[invocation_id]["phase"] = "completed"
+
+    async def wrong_response(_invocation: str) -> dict[str, Any]:
+        return {"ok": True, "data": {
+            "invocation_id": "other", "phase": "completed", "result": {"status": "succeeded"},
+        }}
+
+    method = "invocation_status" if mode == "status" else "invocation_result"
+    monkeypatch.setattr(env.client, method, wrong_response)
+    if mode == "recover":
+        report = await env.ops.reconcile()
+        assert any("different invocation" in message for message in report.unresolved)
+    else:
+        tool = "forge_tool_action_result" if mode == "result" else "forge_tool_action_status"
+        result = await _call(env, tool, {"task_id": task_id, "invocation_id": invocation_id})
+        assert result.is_error and "different invocation" in result.content[0]["text"]
+    assert not env.ops.coordinator.get_task(task_id).execution_records[0].terminal
+    assert invocation_id in env.invocations
+    assert (await _start_demo_action(env, task_id)).is_error
+    assert len(_posts(env.gateway)) == 1
+
+
+@pytest.mark.parametrize("outcome", ["succeeded", "failed"])
+async def test_recovery_waits_for_detailed_result(action_env: Env, outcome: str) -> None:
+    env = action_env
+    task_id = await _create_task(env)
+    invocation_id = (await _start_demo_action(env, task_id)).details["invocation_id"]
+    invocation = env.gateway.invocations[invocation_id]
+    invocation["phase"] = "completed"
+    pending = await env.ops.reconcile()
+    assert not pending.released_invocations
+    assert env.ops.coordinator.get_task(task_id).execution_records[0].status == "pending"
+    invocation["result"] = {"status": outcome}
+    recovered = await env.ops.reconcile()
+    assert recovered.released_invocations == [invocation_id]
+    assert env.ops.coordinator.get_task(task_id).execution_records[0].status == outcome
+    assert len(_posts(env.gateway)) == 1
+
+
+async def test_last_shared_session_observation_releases_binding(action_env: Env) -> None:
+    env = action_env
+    task_id = await _create_task(env)
+    started = await _call(
+        env,
+        "forge_tool_start_session",
+        {"task_id": task_id, "tool_id": "demo.session", "arguments": {}, "ownership": "shared"},
+    )
+    invocation_id = started.details["invocation_id"]
+    task = await env.ops.coordinator.finalize_task(task_id)
+    assert task.terminal and task.binding_id in env.bindings
+    env.gateway.invocations[invocation_id]["phase"] = "stopped"
+    await env.ops.coordinator.read_session(task_id, invocation_id)
+    assert not env.sessions and not env.bindings
+
+
+async def test_unknown_observation_reports_uncertainty_and_allows_cancel(
+    action_env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = action_env
+    task_id = await _create_task(env)
+    env.ops.action_observation_timeout_s = 1.0
+
+    async def uncertain(invocation_id: str) -> dict[str, Any]:
+        return {"ok": True, "data": {"invocation_id": invocation_id, "phase": "unknown"}}
+
+    monkeypatch.setattr(env.client, "invocation_status", uncertain)
+    started = await _start_demo_action(env, task_id)
+    assert started.is_error and started.details["status"] == "unknown"
+    assert not started.details["terminal"]
+    invocation_id = started.details["invocation_id"]
+    assert invocation_id in env.invocations
+    await env.ops.coordinator.cancel_action(task_id, invocation_id)
+    assert _posts(env.gateway)[-1][1] == f"/invocations/{invocation_id}/cancel"
+    assert invocation_id in env.invocations

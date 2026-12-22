@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
@@ -20,6 +19,7 @@ from PhyAgentOS.config.paths import (
     get_forge_runtime_root,
     get_skill_runtime_logs_dir,
 )
+from PhyAgentOS.forge.tool_client import gateway_identity
 from PhyAgentOS.skill_runtime.catalog import SkillCatalog
 from PhyAgentOS.skill_runtime.installer import InstallerError, SkillEnvironmentBuilder
 from PhyAgentOS.skill_runtime.locking import SkillOperationBusyError, SkillOperationLock
@@ -174,13 +174,7 @@ class RuntimeManager:
                 timeout_s=self._startup_timeout_s(profile),
             )
             snapshot = self._gateway_snapshot(manifest) or {}
-            data = snapshot.get("data") if isinstance(snapshot.get("data"), dict) else {}
-            identity = data.get("gateway_identity") or data.get("gateway_id")
-            if not isinstance(identity, str) or not identity:
-                identity = "gateway_" + hashlib.sha256(
-                    json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
-                ).hexdigest()[:20]
-            starting = replace(starting, gateway_identity=identity)
+            starting = replace(starting, gateway_identity=gateway_identity(snapshot))
             running = starting.with_status("running")
             self.state_store.save(running)
             RuntimeProcessTracker(self.state_store.root, running.runtime_instance_id).snapshot()
@@ -293,24 +287,7 @@ class RuntimeManager:
             )
         audit_events = state.audit_events
         if force and active_refs:
-            control_attempts = [
-                self._request_gateway_control(
-                    f"{manifest.gateway_url}/invocations/"
-                    f"{quote(invocation_id, safe='')}/cancel",
-                    reference=invocation_id,
-                    operation="cancel",
-                )
-                for invocation_id in state.active_invocations
-            ]
-            control_attempts.extend(
-                self._request_gateway_control(
-                    f"{manifest.gateway_url}/invocations/"
-                    f"{quote(session_id, safe='')}/stop",
-                    reference=session_id,
-                    operation="stop",
-                )
-                for session_id in state.active_sessions
-            )
+            control_attempts = self._force_stop_controls(manifest, state)
             audit_events = (*audit_events, {
                 "at": utc_now(),
                 "event": "force_stop_with_active_references",
@@ -704,6 +681,35 @@ class RuntimeManager:
         if not isinstance(value, dict):
             raise RuntimeManagerError("Gateway health response must be a JSON object")
         return value
+
+    def _force_stop_controls(
+        self, manifest: SkillManifest, state: RuntimeState
+    ) -> list[dict[str, Any]]:
+        """Clean up the local flow even if its Gateway can no longer be verified."""
+        attempts = []
+        for operation, references in (
+            ("cancel", state.active_invocations),
+            ("stop", state.active_sessions),
+        ):
+            for reference in references:
+                snapshot = None
+                if state.gateway_identity and state.gateway_url == manifest.gateway_url:
+                    snapshot = self._gateway_snapshot(manifest)
+                if snapshot is None or gateway_identity(snapshot) != state.gateway_identity:
+                    attempts.append({
+                        "reference": reference,
+                        "operation": operation,
+                        "outcome": "skipped",
+                        "reason": "gateway_identity_unverified",
+                        "terminal_proven": False,
+                    })
+                    continue
+                attempts.append(self._request_gateway_control(
+                    f"{state.gateway_url}/invocations/{quote(reference, safe='')}/{operation}",
+                    reference=reference,
+                    operation=operation,
+                ))
+        return attempts
 
     @staticmethod
     def _request_gateway_control(

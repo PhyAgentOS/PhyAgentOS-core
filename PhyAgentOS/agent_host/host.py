@@ -144,6 +144,9 @@ class AgentHost:
         self.coding_tools = coding_tools
         self._agent_working_dir = str(task_workspace or Path(store.root).parent)
         self._agent_config_dir = str(Path(self._agent_working_dir) / ".paos-agent")
+        # Reserve the single Core event reader before refresh/open can yield.
+        # Steering and abort only write to the active run and do not take this lock.
+        self._core_lock = asyncio.Lock()
         self._active_run_id: str | None = None
         self._active_tool_task: asyncio.Task[None] | None = None
         if tool_policy is None:
@@ -261,14 +264,16 @@ class AgentHost:
 
     async def start(self) -> None:
         """Start the Core and bind the conversation to a Core-owned session."""
-        await self._refresh_tools(allow_rebind=False)
-        await self._ensure_core()
+        async with self._core_lock:
+            await self._refresh_tools(allow_rebind=False)
+            await self._ensure_core()
 
     async def restart_core(self) -> None:
         """Drop the current Core and reopen the Core-owned session if bound."""
-        await self._refresh_tools(allow_rebind=False)
-        await self._drop_core()
-        await self._ensure_core()
+        async with self._core_lock:
+            await self._refresh_tools(allow_rebind=False)
+            await self._drop_core()
+            await self._ensure_core()
 
     async def submit(
         self,
@@ -277,32 +282,52 @@ class AgentHost:
         on_text: Callable[[str], None] | None = None,
     ) -> RunResult:
         """Submit one user prompt and return after the Core run settles."""
-        message = user_message(text, timestamp=time.time())
-        run_id = f"run_{uuid.uuid4().hex}"
-        try:
-            await self._refresh_tools(allow_rebind=False)
-            await self._ensure_core()
-            await self._send_refresh()
-            self.conversation.append(message)
-            self.store.save(self.conversation)
-            transport = self._require_transport()
-            self._active_run_id = run_id
-            await transport.send(
-                {
-                    "type": "prompt",
-                    "run_id": run_id,
-                    "message": message,
-                }
-            )
-        except (AgentHostError, WorkerError, ProtocolError) as error:
-            self._active_run_id = None
-            await self._drop_core()
-            return RunResult(run_id, "failed", "", str(error))
+        return await self._run(
+            {
+                "type": "prompt",
+                "run_id": f"run_{uuid.uuid4().hex}",
+                "message": user_message(text, timestamp=time.time()),
+            },
+            on_text=on_text,
+        )
 
-        try:
-            return await self._receive_run(transport, run_id, on_text=on_text)
-        finally:
-            self._active_run_id = None
+    async def _run(
+        self,
+        payload: dict[str, Any],
+        *,
+        on_text: Callable[[str], None] | None = None,
+    ) -> RunResult:
+        run_id = payload["run_id"]
+        if self._core_lock.locked():
+            return RunResult(run_id, "failed", "", "another run is active")
+        prompt = payload["type"] == "prompt"
+        async with self._core_lock:
+            try:
+                await self._refresh_tools(allow_rebind=False)
+                await self._ensure_core()
+                await self._send_refresh()
+                if prompt:
+                    self.conversation.append(payload["message"])
+                    self.store.save(self.conversation)
+                transport = self._require_transport()
+                self._active_run_id = run_id
+                await transport.send(payload)
+                return await self._receive_run(
+                    transport,
+                    run_id,
+                    on_text=on_text,
+                    allow_tool_calls=prompt,
+                    return_text=prompt,
+                )
+            except (AgentHostError, WorkerError, ProtocolError) as error:
+                await self._drop_core()
+                return RunResult(run_id, "failed", "", str(error))
+            except asyncio.CancelledError:
+                # An abandoned reader must not leave events for the next run.
+                await self._drop_core()
+                raise
+            finally:
+                self._active_run_id = None
 
     async def _receive_run(
         self,
@@ -464,35 +489,11 @@ class AgentHost:
 
     async def compact(self, custom_instructions: str | None = None) -> RunResult:
         """Run one manual compaction of the conversation context."""
-        if self._active_run_id is not None:
-            return RunResult(
-                "compact", "failed", "", "another run is active"
-            )
-        run_id = f"compact_{uuid.uuid4().hex}"
-        payload: dict[str, Any] = {"type": "compact", "run_id": run_id}
+        payload: dict[str, Any] = {"type": "compact", "run_id": f"compact_{uuid.uuid4().hex}"}
         if custom_instructions:
             payload["custom_instructions"] = custom_instructions
         validate_compact_message(payload)
-        try:
-            await self._refresh_tools(allow_rebind=False)
-            await self._ensure_core()
-            await self._send_refresh()
-            transport = self._require_transport()
-            self._active_run_id = run_id
-            await transport.send(payload)
-        except (AgentHostError, WorkerError, ProtocolError) as error:
-            self._active_run_id = None
-            await self._drop_core()
-            return RunResult(run_id, "failed", "", str(error))
-        try:
-            return await self._receive_run(
-                transport,
-                run_id,
-                allow_tool_calls=False,
-                return_text=False,
-            )
-        finally:
-            self._active_run_id = None
+        return await self._run(payload)
 
     async def export_core_session(
         self,
@@ -508,8 +509,14 @@ class AgentHost:
         history, and never refreshes or mutates the model context. Use
         ``next_cursor`` to continue until it is ``None``.
         """
-        if self._active_run_id is not None:
+        if self._core_lock.locked():
             raise AgentHostError("another run is active")
+        async with self._core_lock:
+            return await self._export_page(cursor, max_entries, max_bytes)
+
+    async def _export_page(
+        self, cursor: str | None, max_entries: int | None, max_bytes: int | None
+    ) -> SessionExportPage:
         await self._ensure_core()
         binding = self.conversation.core_binding
         if binding is None:

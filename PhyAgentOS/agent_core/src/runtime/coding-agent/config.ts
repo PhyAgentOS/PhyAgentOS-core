@@ -103,7 +103,7 @@ export function getCodemodeWorkerSpecifier(): string | URL | undefined {
 export const APP_NAME = "paos";
 export const APP_TITLE = "PAOS";
 export const CONFIG_DIR_NAME = ".PhyAgentOS";
-export const VERSION = "1.2.0";
+export const VERSION = "1.2.0.post2";
 export const ENV_AGENT_DIR = `${APP_NAME.toUpperCase()}_CODING_AGENT_DIR`;
 export const ENV_SESSION_DIR = `${APP_NAME.toUpperCase()}_CODING_AGENT_SESSION_DIR`;
 

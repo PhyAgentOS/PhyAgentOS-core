@@ -70,13 +70,22 @@ POST /invocations/{invocation_id}/cancel
 ```
 
 Result HTTP 202 means pending. Cancel HTTP 200/202 means the cancellation request was processed or
-accepted; it does not prove stop. A timeout means the remote state is unknown. An explicit
-`unknown` terminal outcome closes PAOS accounting as a failure but remains physically uncertain and
-must not trigger a blind retry.
+accepted; it does not prove stop.
 
-Before admission PAOS persists an Action intent and its generated caller ID. Every returned
-invocation/attempt identity is retained. A timeout or transport error leaves an `unknown` record;
-recovery may only read a persisted invocation ID and never repeats the POST blindly.
+PAOS records the Action intent and caller ID before dispatch. A timeout or transport error leaves
+an `unknown` record. The task may close locally as failed, but PAOS retains remote references and
+blocks new tasks on that Runtime instance while the task-owned execution is unresolved.
+
+- With an `invocation_id`, use the original conversation to check or request cancellation of that
+  invocation. A bare `completed` phase triggers a read of `/result`. Recovery uses only GET requests.
+- Without an ID, PAOS cannot query the invocation and will never resubmit it automatically.
+  An operator must check the device before deciding whether to retire the Runtime and start a new
+  instance. A new instance leaves the original execution record intact.
+
+Task calls check the frozen Runtime binding and live Gateway identity. During a forced stop,
+PAOS skips remote cancellation and stop requests if it cannot confirm the Gateway identity.
+It records skipped requests in the audit log and continues local process cleanup. Local process
+exit does not establish that remote motion stopped.
 
 ## 5. Session contract
 

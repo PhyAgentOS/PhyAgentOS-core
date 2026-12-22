@@ -1,29 +1,38 @@
+# Local workspaces, assets, secrets, and project notes
 .worktrees/
 .assets
 .env
-*.pyc
-dist/
+.meta
+AGENTS.md
+plan/
+external/
+evaluation/
+
+# JavaScript dependencies and build outputs
 node_modules/
+dist/
 build/
+
+# Python environments and packaging outputs
+.venv/
+venv/
 *.egg-info/
 *.egg
-*.pyc
-*.pyo
-*.pyd
+poetry.lock
+uv.lock
+
+# Python bytecode and tool caches
+__pycache__/
+*.py[cod]
 *.pyw
 *.pyz
 *.pywz
 *.pyzz
-.venv/
-venv/
-__pycache__/
-poetry.lock
 .pytest_cache/
+.ruff_cache/
+
+# Local logs, editor files, and generated indexes
 botpy.log
 nano.*.save
-SECURITY.md
-.meta
 *.codegraph
-uv.lock
-plan/
-external/
+SECURITY.md

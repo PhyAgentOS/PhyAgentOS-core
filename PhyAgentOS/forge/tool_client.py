@@ -2,10 +2,23 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any
 from urllib.parse import quote
 
 import httpx
+
+
+def gateway_identity(snapshot: dict[str, Any]) -> str:
+    data = snapshot.get("data")
+    value = data if isinstance(data, dict) else {}
+    identity = value.get("gateway_identity") or value.get("gateway_id")
+    if isinstance(identity, str) and identity:
+        return identity
+    return "gateway_" + hashlib.sha256(
+        json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:20]
 
 
 class ForgeToolAPIError(RuntimeError):
@@ -301,4 +314,5 @@ __all__ = [
     "ForgeToolClient",
     "ForgeGatewayToolClient",
     "GatewayToolClient",
+    "gateway_identity",
 ]

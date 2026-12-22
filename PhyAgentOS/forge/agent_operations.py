@@ -569,8 +569,8 @@ class ForgeAgentOperations:
                 record = self.coordinator.require_action_invocation(
                     task_id, invocation_id
                 )
-                if record.terminal:
-                    return _terminal_action_result(
+                if record.terminal or record.status == "unknown":
+                    return _observed_action_result(
                         task_id=task_id,
                         tool_id=tool_id,
                         invocation_id=invocation_id,
@@ -1121,7 +1121,7 @@ def _read_result(
     )
 
 
-def _terminal_action_result(
+def _observed_action_result(
     *,
     task_id: str,
     tool_id: str,

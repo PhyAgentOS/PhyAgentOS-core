@@ -1423,3 +1423,43 @@ async def test_bound_core_identity_mismatch_fails_without_overwriting_binding(
     with pytest.raises(CoreUnavailableError, match="identity mismatch"):
         await host.start()
     assert store.load("identity-mismatch").core_session_id == "core_expected"
+
+
+@pytest.mark.parametrize("pause_at", ["refresh", "prompt"])
+async def test_concurrent_submit_cannot_take_over_core_reader(tmp_path: Path, pause_at: str) -> None:
+    paused = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def on_send(transport: FakeTransport, message: dict[str, Any]) -> None:
+        if message["type"] == "open":
+            await transport.emit(opened_message(message))
+        if message["type"] == pause_at and not paused.is_set():
+            paused.set()
+            await resume.wait()
+        if message["type"] == "prompt":
+            await transport.emit({
+                "type": "run_settled", "run_id": message["run_id"], "status": "completed",
+            })
+
+    factory, transports = make_factory(on_send)
+    host = await AgentHost.create(
+        store=ConversationStore(tmp_path / "history"),
+        conversation_id="concurrent",
+        model=ModelConfig(provider="fake", model="fake"),
+        transport_factory=factory,
+    )
+    first = asyncio.create_task(host.submit("first"))
+    try:
+        await asyncio.wait_for(paused.wait(), timeout=2)
+        second = await asyncio.wait_for(host.submit("second"), timeout=2)
+        assert not second.ok and second.error == "another run is active"
+        assert not (await host.compact()).ok
+        resume.set()
+        assert (await first).ok
+        assert len([m for m in transports[0].sent if m["type"] == "prompt"]) == 1
+        assert len(host.store.load("concurrent").messages) == 1
+        assert (await host.submit("next")).ok
+    finally:
+        resume.set()
+        await first
+        await host.close()

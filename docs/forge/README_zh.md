@@ -69,12 +69,17 @@ POST /invocations/{invocation_id}/cancel
 ```
 
 Result HTTP 202 表示 pending。Cancel HTTP 200/202 表示取消请求已处理或接受，不证明停止。
-Timeout 表示远端状态未知。显式 `unknown` 终态会以失败关闭 PAOS 记账，但物理效果仍不确定，
-不能触发盲目重试。
+PAOS 在提交前记录动作意图和 caller ID。超时或传输错误会留下 `unknown` 记录。
+本地任务可以按失败结算，但 PAOS 仍会保留远端引用，在同一 Runtime 实例上阻止创建新任务。
 
-PAOS 在 admission 前持久化 Action intent 与生成的 caller ID，并保留 Gateway 返回的每个
-invocation/attempt identity。Timeout 或传输错误形成 `unknown` record；恢复只能读取已持久化
-invocation ID，绝不盲目重复 POST。
+- 有 `invocation_id` 时，在原会话查询或请求取消原调用。若状态只返回 `completed`，
+  PAOS 会读取 `/result` 确认结果。恢复过程只发送 GET 请求。
+- 没有编号时，PAOS 无法查询原调用，也不会自动重发。请操作员核实设备状态，
+  再决定是否停用原 Runtime 并启动新实例。新实例不会改变旧调用的执行记录。
+
+任务调用会核对冻结的 Runtime 和当前 Gateway 身份。强制停止时，如果无法确认 Gateway
+身份，PAOS 会跳过远端取消与停止请求并记入审计日志，继续清理本地进程。
+本地进程退出不能证明远端动作已经停止。
 
 ## 5. Session 契约
 

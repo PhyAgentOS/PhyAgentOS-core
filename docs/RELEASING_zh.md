@@ -17,8 +17,9 @@ token，优先使用仅限该项目的 token。`pypi` environment 标识正式�
 1. 同步更新 Python 包、运行时的版本号，以及 README 徽章、发布亮点、News、
    changelog 和带版本的安装示例。审核并将发布改动从 `dev` 合并到 `main`。
 2. 在确定的发布提交上创建 **annotated tag**，格式为 `v主版本.次版本.补丁版本`，annotation
-   延续上一版本的格式。tag 对应代码树必须包含发布工作流；不要移动已发布的 tag。
-3. 等待 **Build release package** 成功，下载其 `phyagentos-v主版本.次版本.补丁版本`
+   延续上一版本的格式。修订发布可使用 `.postN` 后缀，例如 `v1.2.0.post1`。
+   tag 对应代码树必须包含发布工作流。不要移动已发布的 tag。
+3. 等待 **Build release package** 成功，下载其 `phyagentos-<tag>`
    artifact，包含 wheel、源码包和 `SHA256SUMS`。
 4. 为该 tag 创建 GitHub **草稿 Release**，原样附加上述三个文件，完成发布说明后再发布为
    正式版本。务必在点击 Publish release **之前**上传附件。

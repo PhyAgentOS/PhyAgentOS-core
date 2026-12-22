@@ -20,10 +20,11 @@ only in the publish job. Never commit a token or paste it into a workflow input.
    News, changelog and versioned installation examples. Review and merge the
    release changes from `dev` into `main`.
 2. Create an **annotated** `vMAJOR.MINOR.PATCH` tag on the intended release commit,
-   following the previous release's annotation format. The tagged tree must
+   following the previous release's annotation format. Post-release tags may
+   include a canonical suffix such as `v1.2.0.post1`. The tagged tree must
    contain the publishing workflow. Do not move a published tag.
 3. Wait for **Build release package** to succeed. Download its
-   `phyagentos-vMAJOR.MINOR.PATCH` artifact containing the wheel, source archive
+   `phyagentos-<tag>` artifact containing the wheel, source archive
    and `SHA256SUMS`.
 4. Create a **draft** GitHub Release for that tag and attach all three files
    unchanged. Complete the release notes before publishing the draft as a

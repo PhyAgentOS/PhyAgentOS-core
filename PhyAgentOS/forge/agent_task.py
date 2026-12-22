@@ -22,6 +22,12 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from PhyAgentOS.forge.invocation import (
+    check_invocation_id,
+    read_invocation,
+    response_data,
+    tool_status_from_response,
+)
 from PhyAgentOS.forge.tool_binding import (
     BoundToolSpec,
     ForgeSkillBinding,
@@ -34,6 +40,7 @@ from PhyAgentOS.forge.tool_binding import (
 )
 from PhyAgentOS.forge.tool_client import (
     ForgeToolAPITimeoutError,
+    gateway_identity,
 )
 
 TOOL_STATUSES = frozenset(
@@ -48,8 +55,8 @@ TOOL_STATUSES = frozenset(
         "unknown",
     }
 )
-TERMINAL_TOOL_STATUSES = frozenset({"succeeded", "failed", "cancelled", "stopped", "unknown"})
 REMOTE_TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled", "stopped"})
+TERMINAL_TOOL_STATUSES = REMOTE_TERMINAL_STATUSES
 
 
 def utc_now() -> datetime:
@@ -128,7 +135,15 @@ class ToolExecutionRecord(BaseModel):
 
     @property
     def terminal(self) -> bool:
-        return self.status in TERMINAL_TOOL_STATUSES
+        return self.status in TERMINAL_TOOL_STATUSES or (
+            self.semantics == "query" and self.status == "unknown"
+        )
+
+    @property
+    def task_owned_remote(self) -> bool:
+        return self.semantics == "action" or (
+            self.semantics == "session" and self.ownership == "task"
+        )
 
 
 class AgentTaskRecord(BaseModel):
@@ -228,6 +243,27 @@ class AgentTaskStore:
                 raise AgentTaskBusyError(
                     f"AgentTask {active['task_id']} is still non-terminal"
                 )
+            # A locally failed task may still own a running remote operation.
+            # Check the durable journal inside the slot reservation transaction.
+            # A new Runtime generation has its own invocation namespace.
+            for row in connection.execute(
+                "SELECT record_json FROM forge_agent_tasks WHERE status = ?",
+                (AgentTaskStatus.FAILED.value,),
+            ):
+                previous = AgentTaskRecord.model_validate_json(row["record_json"])
+                if (
+                    previous.primary_skill_binding.runtime_instance_id
+                    == record.primary_skill_binding.runtime_instance_id
+                    and any(
+                        (item.task_owned_remote and not item.terminal)
+                        or (item.semantics == "session" and item.status == "unknown")
+                        for item in previous.execution_records
+                    )
+                ):
+                    raise AgentTaskBusyError(
+                        "A previous task on this Runtime has unresolved remote execution. "
+                        "Reconcile it in its original conversation before starting another task."
+                    )
             connection.execute(
                 "INSERT INTO forge_agent_tasks"
                 "(task_id, status, record_json, created_at, updated_at) "
@@ -562,7 +598,7 @@ class AgentTaskCoordinator:
                 caller_id=caller,
                 timeout_ms=timeout_ms,
             )
-            data = _response_data(response)
+            data = response_data(response)
             invocation_id = data.get("invocation_id")
             attempt_id = data.get("attempt_id")
             if not isinstance(invocation_id, str) or not invocation_id:
@@ -631,30 +667,44 @@ class AgentTaskCoordinator:
             kind="Action",
         )
 
+    def _observe_invocation(
+        self,
+        task_id: str,
+        invocation_id: str,
+        response: dict[str, Any],
+        semantics: Literal["action", "session"],
+    ) -> None:
+        check_invocation_id(invocation_id, response)
+
+        def mutate(current: AgentTaskRecord) -> None:
+            self._assert_runtime(current)
+            target = _owned_execution(current, invocation_id, semantics=semantics)
+            status = tool_status_from_response(response, default=target.status)
+            if target.terminal and status != target.status:
+                raise AgentTaskError("Gateway observation conflicts with a terminal execution")
+            target.status = status  # type: ignore[assignment]
+            target.response = response
+            target.updated_at = utc_now()
+
+        task = self.store.update(task_id, mutate, event_type=f"{semantics}_observed")
+        record = _owned_execution(task, invocation_id, semantics=semantics)
+        if record.terminal:
+            tracker = (
+                self.runtime_invocation_ids if semantics == "action" else self.runtime_session_ids
+            )
+            if tracker is not None:
+                self._release_tracker(
+                    tracker, invocation_id, task_id=task_id, label=semantics.title()
+                )
+            self._release_binding_if_settled(task)
+
     def observe_action(
         self,
         task_id: str,
         invocation_id: str,
         response: dict[str, Any],
     ) -> None:
-        task = self.store.get(task_id)
-        record = _owned_execution(task, invocation_id, semantics="action")
-        status = tool_status_from_response(response, default=record.status)
-
-        def mutate(current: AgentTaskRecord) -> None:
-            target = _task_execution(current, record.record_id)
-            target.status = status  # type: ignore[assignment]
-            target.response = response
-            target.updated_at = utc_now()
-
-        self.store.update(task_id, mutate, event_type="action_observed")
-        if status in REMOTE_TERMINAL_STATUSES and self.runtime_invocation_ids is not None:
-            self._release_tracker(
-                self.runtime_invocation_ids,
-                invocation_id,
-                task_id=task_id,
-                label="Action",
-            )
+        self._observe_invocation(task_id, invocation_id, response, "action")
 
     async def read_action(
         self,
@@ -663,21 +713,10 @@ class AgentTaskCoordinator:
         *,
         result: bool = False,
     ) -> dict[str, Any]:
-        self.require_action_invocation(task_id, invocation_id)
         task = self.store.get(task_id)
-        client = self._client_for(task)
-        if result:
-            response = await client.invocation_result(invocation_id)
-            self.observe_action(task_id, invocation_id, response)
-            return response
-        response = await client.invocation_status(invocation_id)
-        if _completed_phase_needs_result(response):
-            result_response = await client.invocation_result(invocation_id)
-            observed = _merge_status_and_result_response(
-                response, result_response
-            )
-            self.observe_action(task_id, invocation_id, observed)
-            return observed
+        _owned_execution(task, invocation_id, semantics="action")
+        client = await self._verified_client(task)
+        response = await read_invocation(client, invocation_id, result=result)
         self.observe_action(task_id, invocation_id, response)
         return response
 
@@ -698,7 +737,9 @@ class AgentTaskCoordinator:
             )
         task = self.store.get(task_id)
         try:
-            response = await self._client_for(task).cancel_invocation(invocation_id)
+            client = await self._verified_client(task)
+            response = await client.cancel_invocation(invocation_id)
+            check_invocation_id(invocation_id, response)
         except Exception as exc:
             self._record_control_error(
                 task_id, record.record_id, exc, event_type="action_cancel_failed"
@@ -745,7 +786,7 @@ class AgentTaskCoordinator:
                 arguments,
                 caller_id=caller,
             )
-            data = _response_data(response)
+            data = response_data(response)
             invocation_id = data.get("invocation_id")
             attempt_id = data.get("attempt_id")
             if not isinstance(invocation_id, str) or not invocation_id:
@@ -820,24 +861,7 @@ class AgentTaskCoordinator:
         invocation_id: str,
         response: dict[str, Any],
     ) -> None:
-        task = self.store.get(task_id)
-        record = _owned_execution(task, invocation_id, semantics="session")
-        status = tool_status_from_response(response, default=record.status)
-
-        def mutate(current: AgentTaskRecord) -> None:
-            target = _task_execution(current, record.record_id)
-            target.status = status  # type: ignore[assignment]
-            target.response = response
-            target.updated_at = utc_now()
-
-        self.store.update(task_id, mutate, event_type="session_observed")
-        if status in REMOTE_TERMINAL_STATUSES and self.runtime_session_ids is not None:
-            self._release_tracker(
-                self.runtime_session_ids,
-                invocation_id,
-                task_id=task_id,
-                label="Session",
-            )
+        self._observe_invocation(task_id, invocation_id, response, "session")
 
     async def read_session(
         self,
@@ -846,14 +870,10 @@ class AgentTaskCoordinator:
         *,
         result: bool = False,
     ) -> dict[str, Any]:
-        self.require_session_invocation(task_id, invocation_id)
         task = self.store.get(task_id)
-        client = self._client_for(task)
-        response = (
-            await client.invocation_result(invocation_id)
-            if result
-            else await client.invocation_status(invocation_id)
-        )
+        _owned_execution(task, invocation_id, semantics="session")
+        client = await self._verified_client(task)
+        response = await read_invocation(client, invocation_id, result=result)
         self.observe_session(task_id, invocation_id, response)
         return response
 
@@ -884,7 +904,9 @@ class AgentTaskCoordinator:
         )
         task = self.store.get(task_id)
         try:
-            response = await self._client_for(task).stop_session(invocation_id)
+            client = await self._verified_client(task)
+            response = await client.stop_session(invocation_id)
+            check_invocation_id(invocation_id, response)
         except Exception as exc:
             self._record_control_error(
                 task_id, record.record_id, exc, event_type="session_stop_failed"
@@ -900,29 +922,28 @@ class AgentTaskCoordinator:
 
     async def cancel_task(self, task_id: str, *, reason: str = "agent_requested") -> AgentTaskRecord:
         task = self.store.get(task_id)
-        if task.terminal:
-            return task
+        self._assert_runtime(task)
         pending = [
             item
             for item in task.execution_records
-            if (
-                item.semantics == "action"
-                or (item.semantics == "session" and item.ownership == "task")
-            )
-            and not item.terminal
-            and item.invocation_id
+            if item.task_owned_remote and not item.terminal and item.invocation_id
         ]
+        if task.terminal and not pending:
+            return task
         responses: dict[str, dict[str, Any]] = {}
         errors: dict[str, dict[str, Any]] = {}
         for item in pending:
             invocation_id = item.invocation_id
             assert invocation_id is not None
             try:
-                responses[invocation_id] = (
-                    await self._client_for(task).stop_session(invocation_id)
+                client = await self._verified_client(task)
+                response = (
+                    await client.stop_session(invocation_id)
                     if item.semantics == "session"
-                    else await self._client_for(task).cancel_invocation(invocation_id)
+                    else await client.cancel_invocation(invocation_id)
                 )
+                check_invocation_id(invocation_id, response)
+                responses[invocation_id] = response
             except Exception as exc:
                 errors[invocation_id] = {
                     "type": type(exc).__name__,
@@ -931,23 +952,23 @@ class AgentTaskCoordinator:
 
         def mutate(current: AgentTaskRecord) -> None:
             current.cancellation_requested = True
-            owned = [
-                item
-                for item in current.execution_records
-                if item.semantics == "action"
-                or (item.semantics == "session" and item.ownership == "task")
-            ]
-            current.status = (
-                AgentTaskStatus.CANCELLING
-                if any(not item.terminal for item in owned)
-                else _cancel_terminal_status(current)
-            )
-            if current.status in TERMINAL_TASK_STATUSES:
-                current.outcome = (
-                    AgentTaskOutcome.CANCELLED
-                    if current.status == AgentTaskStatus.CANCELLED
-                    else AgentTaskOutcome.TOOL_EXECUTION_FAILED
+            # A late cancellation can target an unresolved execution of a failed
+            # task. Preserve the local verdict while recording the control request.
+            if not current.terminal:
+                current.status = (
+                    AgentTaskStatus.CANCELLING
+                    if any(
+                        item.task_owned_remote and not item.terminal
+                        for item in current.execution_records
+                    )
+                    else _cancel_terminal_status(current)
                 )
+                if current.terminal:
+                    current.outcome = (
+                        AgentTaskOutcome.CANCELLED
+                        if current.status == AgentTaskStatus.CANCELLED
+                        else AgentTaskOutcome.TOOL_EXECUTION_FAILED
+                    )
             for item in current.execution_records:
                 if item.invocation_id in responses:
                     item.response = responses[item.invocation_id]
@@ -959,41 +980,28 @@ class AgentTaskCoordinator:
 
         result = self.store.update(task_id, mutate, event_type="task_cancel_requested")
         self._release_binding_if_settled(result)
+        if errors:
+            raise AgentTaskError(
+                "Cancellation could not be confirmed for " + ", ".join(errors)
+                + ". Check the recorded errors and poll the original invocations."
+            )
         return self.store.get(task_id)
 
     async def finalize_task(self, task_id: str) -> AgentTaskRecord:
         task = self.store.get(task_id)
+        self._assert_runtime(task)
         if task.terminal:
             return task
-        pending = [
-            item.invocation_id or item.record_id
-            for item in task.execution_records
-            if (
-                item.semantics == "action"
-                or (item.semantics == "session" and item.ownership == "task")
-            )
-            and not item.terminal
-        ]
-        if pending:
-            raise AgentTaskError(
-                "cannot finalize while task-owned Action/Session invocation(s) are "
-                "non-terminal: " + ", ".join(pending)
-            )
 
         def mutate(current: AgentTaskRecord) -> None:
-            # Re-read the transaction's current record. A concurrent dispatch may
-            # have appended a pending execution after the caller's first read; the
-            # final verdict must not be committed from stale facts.
+            # Only the transaction's current record can authorize finalization.
+            # Unknown permits a local failure, never release of the remote guard.
             if current.terminal:
                 return
             blocked = [
                 item.invocation_id or item.record_id
                 for item in current.execution_records
-                if (
-                    item.semantics == "action"
-                    or (item.semantics == "session" and item.ownership == "task")
-                )
-                and not item.terminal
+                if item.task_owned_remote and not item.terminal and item.status != "unknown"
             ]
             if blocked:
                 raise AgentTaskError(
@@ -1162,18 +1170,15 @@ class AgentTaskCoordinator:
         binding = task.primary_skill_binding
         if binding is None:
             raise AgentTaskError("AgentTask has no frozen Forge Skill binding")
-        if self.runtime is not None:
-            try:
-                assert_binding_runtime(binding, self.runtime)
-            except ForgeSkillBindingError as exc:
-                raise AgentTaskError(str(exc)) from exc
         try:
-            return await validate_bound_tool(
+            tool = await validate_bound_tool(
                 binding,
                 tool_id,
                 semantics,
                 client=self._client_for(task),
             )
+            await self._verified_client(task)
+            return tool
         except ForgeSkillBindingError as exc:
             raise AgentTaskError(str(exc)) from exc
 
@@ -1332,6 +1337,7 @@ class AgentTaskCoordinator:
             )
         ):
             return
+        self._assert_runtime(task)
         self._release_tracker(
             self.runtime_task_binding_ids,
             task.primary_skill_binding.binding_id,
@@ -1369,150 +1375,29 @@ class AgentTaskCoordinator:
 
         self.store.update(task_id, mutate, event_type=event_type)
 
+    def _assert_runtime(self, task: AgentTaskRecord) -> None:
+        if self.runtime is not None:
+            assert_binding_runtime(task.primary_skill_binding, self.runtime)
+
+    async def _verified_client(self, task: AgentTaskRecord) -> Any:
+        """Verify the live Gateway independently of the cached Runtime snapshot."""
+        client = self._client_for(task)
+        expected = task.primary_skill_binding.gateway_identity
+        if not expected:
+            raise ForgeSkillBindingError("Cannot verify a task with no Gateway identity")
+        if gateway_identity(await client.list_tools()) != expected:
+            raise ForgeSkillBindingError("Gateway identity changed; task operation refused")
+        self._assert_runtime(task)
+        return client
+
     def _client_for(self, task: AgentTaskRecord | None) -> Any:
+        if task is not None:
+            self._assert_runtime(task)
         if self.runtime is not None:
             client = getattr(self.runtime, "client", None)
             if client is not None:
                 return client
         return self.client
-
-
-def _completed_phase_needs_result(response: dict[str, Any]) -> bool:
-    """Whether a status snapshot reports completion without result detail.
-
-    A completed phase alone is not enough to persist a terminal status:
-    the detailed result must be read first so success/failure and pending
-    result availability are not collapsed into ``unknown``.
-    """
-    data = _response_data(response)
-    phase = data.get("phase") or data.get("state")
-    status = data.get("status")
-    completed = any(
-        isinstance(value, str) and value.lower() == "completed"
-        for value in (phase, status)
-    )
-    if not completed:
-        return False
-    return _result_detail_status(data.get("result")) is None
-
-
-def _merge_status_and_result_response(
-    status_response: dict[str, Any],
-    result_response: dict[str, Any],
-) -> dict[str, Any]:
-    """Keep status context while attaching detailed result evidence."""
-    result_data = _response_data(result_response)
-    result = result_data.get("result")
-    if _result_detail_status(result) is None:
-        return result_response
-    if isinstance(status_response.get("data"), dict):
-        merged = dict(status_response)
-        data = dict(status_response["data"])
-        data["result"] = result
-        merged["data"] = data
-        return merged
-    merged = dict(result_response)
-    if "data" in merged:
-        data = dict(result_data)
-        data["result"] = result
-        merged["data"] = data
-    return merged
-
-
-def tool_status_from_response(response: dict[str, Any], *, default: str) -> str:
-    """Map a Gateway status/result envelope to one local tool phase.
-
-    A bare ``completed`` phase or a bare ``result.status`` is not enough to
-    declare success: the Gateway may report completion before the detailed
-    action outcome is available. Terminal success requires an explicit phase or
-    a detailed result outcome/status that agrees with success.
-    """
-    data = _response_data(response)
-    phase = data.get("phase") or data.get("state")
-    if isinstance(phase, str):
-        normalized = phase.lower()
-        if normalized == "completed":
-            detail = _result_detail_status(data.get("result"))
-            return detail if detail is not None else "unknown"
-        mapped = _PHASE_STATUS_MAP.get(normalized)
-        if mapped is not None:
-            return mapped
-    status = data.get("status")
-    if isinstance(status, str):
-        normalized = status.lower()
-        if normalized == "available":
-            detail = _result_detail_status(data.get("result"))
-            if detail is not None:
-                return detail
-            return default
-        if normalized == "completed":
-            detail = _result_detail_status(data.get("result"))
-            return detail if detail is not None else "unknown"
-        mapped = _PHASE_STATUS_MAP.get(normalized)
-        if mapped is not None:
-            return mapped
-    detail = _result_detail_status(data.get("result"))
-    if detail is not None:
-        return detail
-    return default
-
-
-def _result_detail_status(result: Any) -> str | None:
-    if not isinstance(result, dict):
-        return None
-    outcome = result.get("outcome")
-    if isinstance(outcome, str):
-        mapped = _OUTCOME_STATUS_MAP.get(outcome.lower())
-        if mapped is not None:
-            return mapped
-    status = result.get("status")
-    if isinstance(status, str):
-        mapped = _RESULT_STATUS_MAP.get(status.lower())
-        if mapped is not None:
-            return mapped
-    return None
-
-
-_PHASE_STATUS_MAP = {
-    "pending": "pending",
-    "queued": "pending",
-    "dispatching": "pending",
-    "starting": "pending",
-    "accepted": "accepted",
-    "running": "running",
-    "stopping": "running",
-    "succeeded": "succeeded",
-    "failed": "failed",
-    "cancelled": "cancelled",
-    "canceled": "cancelled",
-    "stopped": "stopped",
-    "unknown": "unknown",
-}
-
-_OUTCOME_STATUS_MAP = {
-    "success": "succeeded",
-    "succeeded": "succeeded",
-    "failure": "failed",
-    "failed": "failed",
-    "cancelled": "cancelled",
-    "canceled": "cancelled",
-    "stopped": "stopped",
-    "unknown": "unknown",
-}
-
-_RESULT_STATUS_MAP = {
-    "succeeded": "succeeded",
-    "failed": "failed",
-    "cancelled": "cancelled",
-    "canceled": "cancelled",
-    "stopped": "stopped",
-    "unknown": "unknown",
-    "pending": "pending",
-    "queued": "pending",
-    "accepted": "accepted",
-    "running": "running",
-    "stopping": "running",
-}
 
 
 def _task_execution(task: AgentTaskRecord, record_id: str) -> ToolExecutionRecord:
@@ -1568,12 +1453,7 @@ def _owned_execution(
 
 
 def _cancel_terminal_status(task: AgentTaskRecord) -> AgentTaskStatus:
-    owned = [
-        item
-        for item in task.execution_records
-        if item.semantics == "action"
-        or (item.semantics == "session" and item.ownership == "task")
-    ]
+    owned = [item for item in task.execution_records if item.task_owned_remote]
     if not owned or all(
         item.status in {"cancelled", "stopped"} or item.rejected_before_dispatch
         for item in owned
@@ -1603,7 +1483,7 @@ def _execution_facts_succeeded(task: AgentTaskRecord) -> bool:
 
 
 def _query_outcome(response: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
-    data = _response_data(response)
+    data = response_data(response)
     value = data.get("response", data)
     if not isinstance(value, dict):
         return "failed", {
@@ -1628,7 +1508,7 @@ def _query_outcome(response: dict[str, Any]) -> tuple[str, dict[str, Any] | None
 
 def _remote_identity(exc: Exception) -> tuple[str | None, str | None]:
     payload = getattr(exc, "payload", None)
-    data = _response_data(payload) if isinstance(payload, dict) else {}
+    data = response_data(payload) if isinstance(payload, dict) else {}
     invocation_id = data.get("invocation_id")
     attempt_id = data.get("attempt_id")
     return (
@@ -1654,13 +1534,6 @@ def _rejected_before_dispatch(exc: Exception) -> bool:
         return False
     invocation_id, attempt_id = _remote_identity(exc)
     return invocation_id is None and attempt_id is None
-
-
-def _response_data(payload: dict[str, Any] | None) -> dict[str, Any]:
-    if not isinstance(payload, dict):
-        return {}
-    data = payload.get("data")
-    return data if isinstance(data, dict) else payload
 
 
 def _runtime_gateway_identity(runtime: Any | None) -> str | None:

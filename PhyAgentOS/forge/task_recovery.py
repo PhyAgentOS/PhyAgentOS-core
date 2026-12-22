@@ -8,8 +8,6 @@ when no identity was learned the record stays ``unknown``.
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
 from collections.abc import MutableSet, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -18,10 +16,10 @@ from PhyAgentOS.forge.agent_task import (
     REMOTE_TERMINAL_STATUSES,
     AgentTaskError,
     AgentTaskStore,
-    tool_status_from_response,
     utc_now,
 )
-from PhyAgentOS.forge.tool_client import ForgeToolClient
+from PhyAgentOS.forge.invocation import read_invocation, tool_status_from_response
+from PhyAgentOS.forge.tool_client import ForgeToolClient, gateway_identity
 
 
 @dataclass
@@ -173,7 +171,7 @@ async def _reconcile(
                 f"Gateway identity check failed: {type(exc).__name__}: {exc}"
             )
             return
-        observed = _gateway_identity(snapshot)
+        observed = gateway_identity(snapshot)
         if observed != expected_gateway_identity:
             report.unresolved.append(
                 "Gateway identity changed; retained references were not queried"
@@ -201,6 +199,7 @@ async def _reconcile(
             runtime_instance_id,
             skill_name,
             runtime_profile,
+            expected_gateway_identity,
         ):
             if explicit:
                 report.unresolved.append(
@@ -259,13 +258,10 @@ async def _reconcile(
                 _add_reference(tracker, invocation_id, report, "invocation")
             observation_received = False
             try:
-                response = await client.invocation_status(invocation_id)
-                returned_id = response.get("data", {}).get("invocation_id", invocation_id)
-                if returned_id != invocation_id:
-                    raise ValueError("Gateway returned a different invocation identity")
+                response = await read_invocation(client, invocation_id)
                 status = tool_status_from_response(response, default="unknown")
                 observation_received = True
-                _mark_record(
+                saved = _mark_record(
                     tasks,
                     task.task_id,
                     record.record_id,
@@ -275,6 +271,8 @@ async def _reconcile(
                     report=report,
                     payload={"invocation_id": invocation_id, "phase": status},
                 )
+                if not saved:
+                    continue
                 if status in REMOTE_TERMINAL_STATUSES:
                     if tracker is not None:
                         _discard_reference(tracker, invocation_id, report, "invocation")
@@ -341,10 +339,12 @@ def _mark_record(
     response: dict[str, Any] | None = None,
     error: dict[str, Any] | None = None,
     payload: dict[str, Any] | None = None,
-) -> None:
+) -> bool:
     def mutate(current: Any) -> None:
         for item in current.execution_records:
             if item.record_id == record_id:
+                if item.terminal and item.status != status:
+                    raise AgentTaskError("Stale recovery observation of a terminal execution")
                 item.status = status
                 if response is not None:
                     item.response = response
@@ -362,8 +362,10 @@ def _mark_record(
             payload=payload or {"record_id": record_id, "status": status},
         )
         report.reconciled.append(record_id)
+        return True
     except Exception as exc:  # noqa: BLE001 - report, do not abort recovery
         report.unresolved.append(f"{record_id}: local update failed: {exc}")
+        return False
 
 
 def _add_reference(
@@ -396,7 +398,10 @@ def _binding_matches(
     runtime_instance_id: str | None,
     skill_name: str | None,
     runtime_profile: str | None,
+    expected_gateway_identity: str | None,
 ) -> bool:
+    if expected_gateway_identity is not None and binding.gateway_identity != expected_gateway_identity:
+        return False
     if gateway_url is not None and (
         binding.gateway_url.rstrip("/") != gateway_url.rstrip("/")
     ):
@@ -410,17 +415,6 @@ def _binding_matches(
     if runtime_profile is not None and binding.runtime_profile != runtime_profile:
         return False
     return True
-
-
-def _gateway_identity(snapshot: dict[str, Any]) -> str:
-    data = snapshot.get("data")
-    value = data if isinstance(data, dict) else {}
-    identity = value.get("gateway_identity") or value.get("gateway_id")
-    if isinstance(identity, str) and identity:
-        return identity
-    return "gateway_" + hashlib.sha256(
-        json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()[:20]
 
 
 def _merge_report(target: ReconciliationReport, source: ReconciliationReport) -> None:

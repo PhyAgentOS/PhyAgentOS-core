@@ -95,6 +95,7 @@ def test_force_stop_attempts_remote_controls_and_audits_unknown_effects(
             status="running",
             flow_name="paos-runtime-skill-local",
             gateway_url="http://127.0.0.1:19092",
+            gateway_identity="gateway-one",
             active_invocations=("action-one",),
             active_sessions=("session-one",),
             active_task_bindings=("binding-one",),
@@ -123,6 +124,9 @@ def test_force_stop_attempts_remote_controls_and_audits_unknown_effects(
             "terminal_proven": False,
         }
 
+    monkeypatch.setattr(manager, "_gateway_snapshot", lambda _: {
+        "ok": True, "data": {"gateway_identity": "gateway-one"},
+    })
     monkeypatch.setattr(manager, "_request_gateway_control", control)
     monkeypatch.setattr(manager, "_stop_flow", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(manager, "_flow_running", lambda *_args: False)
@@ -149,3 +153,29 @@ def test_force_stop_attempts_remote_controls_and_audits_unknown_effects(
     assert event["event"] == "force_stop_with_active_references"
     assert event["references"] == ["action-one", "binding-one", "session-one"]
     assert all(item["terminal_proven"] is False for item in event["control_attempts"])
+
+
+
+@pytest.mark.parametrize("observed", ["replacement", None])
+def test_force_stop_skips_remote_controls_for_unverified_gateway(tmp_path, monkeypatch, observed):
+    manager = _manager(tmp_path)
+    manager.state_store.save(RuntimeState(
+        skill_name="move-arm-by-ee",
+        profile="mujoco",
+        status="running",
+        flow_name="paos-move-arm-by-ee-mujoco",
+        gateway_url="http://127.0.0.1:19002",
+        gateway_identity="original",
+        active_invocations=("action-one",),
+        active_sessions=("session-one",),
+    ))
+    snapshot = {"ok": True, "data": {"gateway_identity": observed}} if observed else None
+    monkeypatch.setattr(manager, "_gateway_snapshot", lambda _: snapshot)
+    monkeypatch.setattr(manager, "_request_gateway_control", lambda *a, **kw: pytest.fail("unexpected POST"))
+    monkeypatch.setattr(manager, "_stop_flow", lambda *a, **kw: None)
+    monkeypatch.setattr(manager, "_flow_running", lambda _: False)
+    stopped = manager.stop("move-arm-by-ee", force=True)
+    assert stopped.status == "stopped"
+    attempts = stopped.audit_events[-1]["control_attempts"]
+    assert [item["operation"] for item in attempts] == ["cancel", "stop"]
+    assert all(item["outcome"] == "skipped" and not item["terminal_proven"] for item in attempts)

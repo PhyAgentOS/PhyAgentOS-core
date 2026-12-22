@@ -1,0 +1,270 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="1200" height="680" role="img" aria-labelledby="title desc">
+  <title id="title">PhyAgentOS Architecture</title>
+  <desc id="desc">Decoupled Agentic Runtime (Host, Core, Model) and Physical Execution (Forge Tool Client, Skill Runtime, Forge Gateway, Dora Dataflow, and simulators or real robots).</desc>
+  <defs>
+    <style>
+      .sans { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+      .mono { font-family: "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; }
+
+      /* Strict 5-size typographic scale — zero inline font-size overrides */
+      .t-title { font-size: 28px; font-weight: 700; fill: #0f172a; letter-spacing: -0.3px; }
+      .t-sub   { font-size: 15px; font-weight: 500; fill: #64748b; }
+      .t-col   { font-size: 16px; font-weight: 700; fill: #ffffff; letter-spacing: 0.2px; }
+      .t-card  { font-size: 15px; font-weight: 700; fill: #0f172a; }
+      .t-body  { font-size: 13px; font-weight: 500; fill: #475569; }
+      .t-tag   { font-size: 11.5px; font-weight: 600; }
+    </style>
+
+    <filter id="shadow" x="-6%" y="-8%" width="112%" height="122%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3.5" flood-color="#0f172a" flood-opacity="0.06"/>
+    </filter>
+
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="100%" stop-color="#f1f5f9"/>
+    </linearGradient>
+
+    <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0f766e"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-indigo" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4338ca"/>
+    </marker>
+    <marker id="arr-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6d28d9"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect x="0" y="0" width="1200" height="680" rx="16" fill="url(#bg)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="678.5" rx="15.5" fill="none" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <g transform="translate(36, 26)">
+    <rect x="0" y="2" width="7" height="48" rx="3.5" fill="#4264ce"/>
+    <text x="20" y="27" class="sans t-title">PhyAgentOS Architecture</text>
+    <text x="20" y="50" class="sans t-sub">Decoupled Agentic Runtime &amp; Physical Execution</text>
+    <rect x="1044" y="12" width="84" height="30" rx="15" fill="#e0e7ff" stroke="#a5b4fc"/>
+    <text x="1086" y="31" text-anchor="middle" class="mono t-body" style="fill:#3730a3;font-weight:700;">v2.0.0</text>
+  </g>
+
+  <line x1="36" y1="96" x2="1164" y2="96" stroke="#e2e8f0" stroke-width="1"/>
+
+  <!-- Local state connectors (drawn behind bypass rail) -->
+  <line x1="598" y1="498" x2="598" y2="520" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="4,4"/>
+  <line x1="598" y1="536" x2="598" y2="562" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="4,4"/>
+  <line x1="824" y1="498" x2="824" y2="562" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="4,4"/>
+
+  <!-- ==================== 1. CLI LAYER ==================== -->
+  <g>
+    <rect x="36" y="114" width="176" height="384" rx="12" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1.5"/>
+    <path d="M 36 126 Q 36 114 48 114 L 200 114 Q 212 114 212 126 L 212 156 L 36 156 Z" fill="#0f766e"/>
+    <text x="124" y="141" text-anchor="middle" class="sans t-col">CLI</text>
+
+    <!-- paos agent -->
+    <g filter="url(#shadow)">
+      <rect x="52" y="190" width="144" height="96" rx="10" fill="#ffffff" stroke="#5eead4" stroke-width="1.3"/>
+      <rect x="52" y="190" width="5" height="96" rx="2.5" fill="#0f766e"/>
+      <text x="126" y="229" text-anchor="middle" class="mono t-card" style="fill:#0f766e;">paos agent</text>
+      <text x="126" y="258" text-anchor="middle" class="sans t-body">Chat &amp; setup</text>
+    </g>
+
+    <!-- paos skill -->
+    <g filter="url(#shadow)">
+      <rect x="52" y="346" width="144" height="96" rx="10" fill="#ffffff" stroke="#5eead4" stroke-width="1.3"/>
+      <rect x="52" y="346" width="5" height="96" rx="2.5" fill="#14b8a6"/>
+      <text x="126" y="385" text-anchor="middle" class="mono t-card" style="fill:#0f766e;">paos skill</text>
+      <text x="126" y="414" text-anchor="middle" class="sans t-body">Skills &amp; Nodes</text>
+    </g>
+  </g>
+
+  <!-- ==================== 2. AGENTIC RUNTIME ==================== -->
+  <g>
+    <rect x="256" y="114" width="376" height="384" rx="12" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.6"/>
+    <path d="M 256 126 Q 256 114 268 114 L 620 114 Q 632 114 632 126 L 632 156 L 256 156 Z" fill="#4264ce"/>
+    <text x="444" y="141" text-anchor="middle" class="sans t-col">Agentic Runtime</text>
+
+    <!-- Host -->
+    <g filter="url(#shadow)">
+      <rect x="276" y="176" width="336" height="124" rx="10" fill="#ffffff" stroke="#93c5fd" stroke-width="1.3"/>
+      <rect x="276" y="176" width="5" height="124" rx="2.5" fill="#2563eb"/>
+      <text x="296" y="206" class="sans t-card" style="fill:#1d4ed8;">Host</text>
+
+      <rect x="296" y="218" width="142" height="34" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
+      <text x="367" y="240" text-anchor="middle" class="sans t-body">Session &amp; Policy</text>
+
+      <rect x="450" y="218" width="144" height="34" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
+      <text x="522" y="240" text-anchor="middle" class="sans t-body">Vision Tool</text>
+
+      <!-- Highlighted Approval Bar -->
+      <rect x="296" y="260" width="298" height="28" rx="7" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.2"/>
+      <g transform="translate(382, 266)">
+        <rect x="1.5" y="7" width="10" height="7.5" rx="1.5" fill="none" stroke="#b45309" stroke-width="1.5"/>
+        <path d="M 4 7 L 4 4.8 A 2.5 2.5 0 0 1 9 4.8 L 9 7" fill="none" stroke="#b45309" stroke-width="1.5"/>
+      </g>
+      <text x="454" y="279" text-anchor="middle" class="sans t-body" style="fill:#92400e;font-weight:700;">Human Approval</text>
+    </g>
+
+    <!-- JSONL link -->
+    <line x1="364" y1="301" x2="364" y2="335" stroke="#2563eb" stroke-width="2" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)"/>
+    <rect x="378" y="307" width="76" height="22" rx="11" fill="#dbeafe"/>
+    <text x="416" y="322" text-anchor="middle" class="mono t-tag" style="fill:#1d4ed8;">JSONL</text>
+
+    <!-- Core -->
+    <g filter="url(#shadow)">
+      <rect x="276" y="336" width="176" height="76" rx="10" fill="#ffffff" stroke="#a5b4fc" stroke-width="1.3"/>
+      <rect x="276" y="336" width="5" height="76" rx="2.5" fill="#4f46e5"/>
+      <text x="366" y="368" text-anchor="middle" class="sans t-card" style="fill:#3730a3;">Core</text>
+      <text x="366" y="395" text-anchor="middle" class="sans t-body">Loop · Context</text>
+    </g>
+
+    <!-- Model -->
+    <g filter="url(#shadow)">
+      <rect x="466" y="336" width="146" height="76" rx="10" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.3"/>
+      <rect x="466" y="336" width="5" height="76" rx="2.5" fill="#6366f1"/>
+      <text x="541" y="368" text-anchor="middle" class="sans t-card" style="fill:#4338ca;">Model</text>
+      <text x="541" y="395" text-anchor="middle" class="sans t-body">Providers</text>
+    </g>
+
+    <line x1="452" y1="374" x2="466" y2="374" stroke="#4f46e5" stroke-width="1.8"/>
+
+    <!-- LLM / VLM Providers -->
+    <line x1="539" y1="413" x2="539" y2="432" stroke="#6366f1" stroke-width="1.9" marker-start="url(#arr-indigo)" marker-end="url(#arr-indigo)"/>
+    <g filter="url(#shadow)">
+      <rect x="276" y="434" width="336" height="48" rx="9" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+      <text x="444" y="463" text-anchor="middle" class="sans t-body" style="fill:#1e293b;font-weight:700;">LLM / VLM Providers</text>
+    </g>
+  </g>
+
+  <!-- ==================== 3. PHYSICAL EXECUTION ==================== -->
+  <g>
+    <rect x="688" y="114" width="272" height="384" rx="12" fill="#eef2ff" stroke="#a5b4fc" stroke-width="1.6"/>
+    <path d="M 688 126 Q 688 114 700 114 L 948 114 Q 960 114 960 126 L 960 156 L 688 156 Z" fill="#3730a3"/>
+    <text x="824" y="141" text-anchor="middle" class="sans t-col">Physical Execution</text>
+
+    <!-- Forge Client -->
+    <g filter="url(#shadow)">
+      <rect x="708" y="176" width="232" height="106" rx="10" fill="#ffffff" stroke="#a5b4fc" stroke-width="1.3"/>
+      <rect x="708" y="176" width="5" height="106" rx="2.5" fill="#4338ca"/>
+      <text x="826" y="213" text-anchor="middle" class="sans t-card" style="fill:#3730a3;">Forge Tool Client</text>
+      <text x="826" y="242" text-anchor="middle" class="sans t-body">Query · Action · Session</text>
+      <text x="826" y="264" text-anchor="middle" class="mono t-tag" style="fill:#64748b;">forge/</text>
+    </g>
+
+    <!-- Manifest URL arrow -->
+    <line x1="824" y1="308" x2="824" y2="284" stroke="#4338ca" stroke-width="1.8" marker-end="url(#arr-indigo)"/>
+    <rect x="836" y="285" width="96" height="20" rx="10" fill="#e0e7ff"/>
+    <text x="884" y="299" text-anchor="middle" class="sans t-tag" style="fill:#3730a3;">Gateway URL</text>
+
+    <!-- Skill Runtime -->
+    <g filter="url(#shadow)">
+      <rect x="708" y="309" width="232" height="103" rx="10" fill="#ffffff" stroke="#a5b4fc" stroke-width="1.3"/>
+      <rect x="708" y="309" width="5" height="103" rx="2.5" fill="#4f46e5"/>
+      <text x="826" y="346" text-anchor="middle" class="sans t-card" style="fill:#3730a3;">Skill Runtime</text>
+      <text x="826" y="375" text-anchor="middle" class="sans t-body">Install · Verify · Dora</text>
+      <text x="826" y="397" text-anchor="middle" class="mono t-tag" style="fill:#64748b;">skill_runtime/</text>
+    </g>
+
+    <!-- Resource Registry -->
+    <line x1="824" y1="432" x2="824" y2="413" stroke="#4338ca" stroke-width="1.9" marker-end="url(#arr-indigo)"/>
+    <g filter="url(#shadow)">
+      <rect x="708" y="434" width="232" height="48" rx="9" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+      <text x="824" y="463" text-anchor="middle" class="sans t-body" style="fill:#1e293b;font-weight:700;">Resource Registry</text>
+    </g>
+  </g>
+
+  <!-- ==================== 4. ENVIRONMENT ==================== -->
+  <g>
+    <rect x="1004" y="114" width="160" height="384" rx="12" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.6"/>
+    <path d="M 1004 126 Q 1004 114 1016 114 L 1152 114 Q 1164 114 1164 126 L 1164 156 L 1004 156 Z" fill="#6d28d9"/>
+    <text x="1084" y="141" text-anchor="middle" class="sans t-col">Environment</text>
+
+    <!-- Active Skill Profile -->
+    <g filter="url(#shadow)">
+      <rect x="1018" y="176" width="132" height="162" rx="10" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.3"/>
+      <rect x="1028" y="192" width="112" height="56" rx="8" fill="#f5f3ff" stroke="#a78bfa"/>
+      <text x="1084" y="217" text-anchor="middle" class="sans t-body" style="fill:#5b21b6;font-weight:700;">Forge</text>
+      <text x="1084" y="236" text-anchor="middle" class="sans t-body" style="fill:#5b21b6;font-weight:700;">Gateway</text>
+
+      <line x1="1084" y1="248" x2="1084" y2="268" stroke="#7c3aed" stroke-width="1.6" marker-start="url(#arr-purple)" marker-end="url(#arr-purple)"/>
+
+      <rect x="1028" y="268" width="112" height="54" rx="8" fill="#f5f3ff" stroke="#a78bfa"/>
+      <text x="1084" y="292" text-anchor="middle" class="sans t-body" style="fill:#5b21b6;font-weight:700;">Dora</text>
+      <text x="1084" y="311" text-anchor="middle" class="sans t-body" style="fill:#5b21b6;font-weight:700;">Dataflow</text>
+    </g>
+
+    <line x1="1084" y1="339" x2="1084" y2="365" stroke="#6d28d9" stroke-width="1.9" marker-start="url(#arr-purple)" marker-end="url(#arr-purple)"/>
+
+    <!-- Simulators -->
+    <g filter="url(#shadow)">
+      <rect x="1018" y="366" width="132" height="52" rx="9" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.2"/>
+      <text x="1084" y="397" text-anchor="middle" class="sans t-card" style="fill:#4c1d95;">Simulators</text>
+    </g>
+
+    <!-- Real Robots -->
+    <g filter="url(#shadow)">
+      <rect x="1018" y="430" width="132" height="52" rx="9" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.2"/>
+      <text x="1084" y="461" text-anchor="middle" class="sans t-card" style="fill:#4c1d95;">Real Robots</text>
+    </g>
+  </g>
+
+  <!-- ==================== ARROWS (ZERO CROSSINGS) ==================== -->
+  <!-- paos agent -> Host -->
+  <path d="M 196 238 L 274 238" fill="none" stroke="#0f766e" stroke-width="2" marker-end="url(#arr-teal)"/>
+
+  <!-- paos skill -> Skill Runtime (bottom bypass rail) -->
+  <path d="M 196 394 L 234 394 L 234 528 L 664 528 L 664 382 L 706 382" fill="none" stroke="#0f766e" stroke-width="1.9" stroke-dasharray="6,4" marker-end="url(#arr-teal)"/>
+  <rect x="336" y="515" width="216" height="26" rx="13" fill="#f0fdfa" stroke="#5eead4" stroke-width="1.2"/>
+  <text x="444" y="532" text-anchor="middle" class="sans t-tag" style="fill:#0f766e;">Direct CLI (no Node.js)</text>
+
+  <!-- Host -> Forge Client -->
+  <path d="M 612 224 L 706 224" fill="none" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)"/>
+  <rect x="631" y="201" width="58" height="19" rx="9.5" fill="#dbeafe"/>
+  <text x="660" y="214" text-anchor="middle" class="sans t-tag" style="fill:#1d4ed8;">Tool API</text>
+
+  <!-- Host -> Skill Runtime -->
+  <path d="M 612 274 L 648 274 L 648 340 L 706 340" fill="none" stroke="#2563eb" stroke-width="1.9" marker-end="url(#arr-blue)"/>
+
+  <!-- Forge Client <-> Forge Gateway -->
+  <path d="M 940 220 L 1026 220" fill="none" stroke="#4338ca" stroke-width="2" marker-start="url(#arr-indigo)" marker-end="url(#arr-indigo)"/>
+  <rect x="960" y="196" width="44" height="19" rx="9.5" fill="#e0e7ff"/>
+  <text x="982" y="209" text-anchor="middle" class="mono t-tag" style="fill:#3730a3;">HTTP</text>
+
+  <!-- Skill Runtime -> Dora Dataflow -->
+  <path d="M 940 360 L 982 360 L 982 295 L 1026 295" fill="none" stroke="#4338ca" stroke-width="2" marker-end="url(#arr-indigo)"/>
+  <rect x="962" y="366" width="40" height="19" rx="9.5" fill="#e0e7ff"/>
+  <text x="982" y="379" text-anchor="middle" class="mono t-tag" style="fill:#3730a3;">dora</text>
+
+  <!-- ==================== LOCAL STATE ==================== -->
+  <g transform="translate(36, 562)">
+    <rect x="0" y="0" width="1128" height="62" rx="11" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="6,4"/>
+    <rect x="14" y="14" width="160" height="34" rx="8" fill="#1e293b"/>
+    <text x="94" y="36" text-anchor="middle" class="mono t-body" style="fill:#ffffff;font-weight:700;">~/.PhyAgentOS/</text>
+
+    <rect x="192" y="12" width="296" height="38" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
+    <text x="340" y="36" text-anchor="middle" class="sans t-body">Config &amp; Auth</text>
+
+    <rect x="504" y="12" width="302" height="38" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
+    <text x="655" y="36" text-anchor="middle" class="sans t-body">Sessions &amp; Extensions</text>
+
+    <rect x="822" y="12" width="292" height="38" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
+    <text x="968" y="36" text-anchor="middle" class="sans t-body">Skills, Nodes &amp; State</text>
+  </g>
+
+  <!-- Minimal Footer Legend -->
+  <g transform="translate(36, 643)">
+    <line x1="0" y1="9" x2="28" y2="9" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arr-blue)"/>
+    <text x="36" y="13" class="sans t-body">Runtime call</text>
+
+    <line x1="150" y1="9" x2="178" y2="9" stroke="#0f766e" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arr-teal)"/>
+    <text x="186" y="13" class="sans t-body">Direct CLI</text>
+
+    <rect x="284" y="1" width="16" height="16" rx="3" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.3"/>
+    <text x="308" y="13" class="sans t-body">Human approval</text>
+
+    <text x="1128" y="13" text-anchor="end" class="sans t-body">MIT License · Skills &amp; Nodes distributed separately</text>
+  </g>
+</svg>
