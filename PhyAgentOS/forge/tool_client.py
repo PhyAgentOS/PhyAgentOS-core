@@ -21,6 +21,13 @@ def gateway_identity(snapshot: dict[str, Any]) -> str:
     ).hexdigest()[:20]
 
 
+def gateway_error_message(payload: dict[str, Any]) -> str | None:
+    """Extract the Gateway's error text before adding HTTP client diagnostics."""
+    error = payload.get("error")
+    message = error.get("message") if isinstance(error, dict) else None
+    return _optional_str(message or payload.get("msg") or payload.get("message"))
+
+
 class ForgeToolAPIError(RuntimeError):
     """A Tool API transport, HTTP, or response-contract failure."""
 
@@ -229,12 +236,7 @@ class ForgeToolClient:
         if response.status_code not in expected_statuses or data.get("ok") is not True:
             error = data.get("error")
             error_data = error if isinstance(error, dict) else {}
-            message = (
-                error_data.get("message")
-                or data.get("msg")
-                or data.get("message")
-                or f"unexpected HTTP {response.status_code}"
-            )
+            message = gateway_error_message(data) or f"unexpected HTTP {response.status_code}"
             raise ForgeToolAPIError(
                 f"Forge Gateway Tool API {path} rejected request: {message}",
                 status_code=response.status_code,
@@ -314,5 +316,6 @@ __all__ = [
     "ForgeToolClient",
     "ForgeGatewayToolClient",
     "GatewayToolClient",
+    "gateway_error_message",
     "gateway_identity",
 ]

@@ -72,6 +72,13 @@ POST /invocations/{invocation_id}/cancel
 Result HTTP 202 means pending. Cancel HTTP 200/202 means the cancellation request was processed or
 accepted; it does not prove stop.
 
+Queries and Actions can omit the top-level `timeout_ms` to use the Gateway default.
+The Gateway caps it at `tools.invoke_timeout_ms`. It cannot extend the Host observation window.
+When Gateway 1.1.4 returns HTTP 400 explicitly reporting that the requested timeout exceeds
+this limit and supplies no invocation or attempt ID, PAOS records the request as `failed`
+with `rejected_before_dispatch=true`. Submit a corrected request in the same task by omitting
+the field or reducing it to the limit or below. Actions still require approval.
+
 PAOS records the Action intent and caller ID before dispatch. A timeout or transport error leaves
 an `unknown` record. The task may close locally as failed, but PAOS retains remote references and
 blocks new tasks on that Runtime instance while the task-owned execution is unresolved.

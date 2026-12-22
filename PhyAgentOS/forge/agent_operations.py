@@ -23,6 +23,7 @@ from PhyAgentOS.forge.agent_task import (
     AgentTaskStatus,
     AgentTaskStore,
     ToolExecutionRecord,
+    is_invoke_timeout_rejection,
 )
 from PhyAgentOS.forge.agent_tools import ForgeToolResult
 from PhyAgentOS.forge.task_recovery import ReconciliationReport
@@ -1251,9 +1252,8 @@ def _error_result(
             except Exception:
                 task = None
     if task is not None:
-        executions = [
-            item for item in task.execution_records if item.semantics in {"action", "session"}
-        ]
+        semantics = {"query"} if tool.operation == "tool_query" else {"action", "session"}
+        executions = [item for item in task.execution_records if item.semantics in semantics]
         if executions:
             latest = executions[-1]
             details["execution"] = latest.model_dump(mode="json")
@@ -1278,6 +1278,13 @@ def _error_result(
                 f"Forge {tool.operation} timed out. Remote state is unknown; the "
                 "operation was not retried and must not be resent blindly. "
                 f"{error}"
+            )
+        elif is_invoke_timeout_rejection(error, arguments.get("timeout_ms")):
+            details["rejected_before_dispatch"] = True
+            message = (
+                f"Gateway rejected {tool.operation} before dispatch. {error}. "
+                "Keep the current task and omit timeout_ms to use the Gateway default, "
+                "or specify a value within the reported limit."
             )
         else:
             message = f"Forge Gateway rejected {tool.operation}: {error}"
@@ -1429,7 +1436,15 @@ def _invoke_schema(*, include_timeout: bool) -> dict[str, Any]:
         "arguments": {"type": "object"},
     }
     if include_timeout:
-        properties["timeout_ms"] = {"type": "integer", "minimum": 1}
+        properties["timeout_ms"] = {
+            "type": "integer",
+            "minimum": 1,
+            "description": (
+                "Omit to use the Gateway default. This optional invocation deadline in "
+                "milliseconds is capped by the Gateway's configured tools.invoke_timeout_ms. "
+                "It does not extend the Host observation window."
+            ),
+        }
     return _schema(properties, ["task_id", "tool_id", "arguments"])
 
 

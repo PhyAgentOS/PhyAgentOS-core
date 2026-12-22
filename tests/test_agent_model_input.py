@@ -90,6 +90,14 @@ def test_agent_model_config_validates_compaction_settings() -> None:
         AgentModelConfig(contextWindow=100, reserveTokens=100)
 
 
+def test_default_context_is_one_million_with_800k_compaction_threshold() -> None:
+    assert ModelConfig().context_window == 1048576
+    assert ModelConfig().reserve_tokens == 248576
+    schema_config = AgentModelConfig()
+    assert schema_config.context_window == 1048576
+    assert schema_config.reserve_tokens == 248576
+
+
 def test_detect_model_input_modalities_reads_common_upstream_fields(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -197,4 +205,4 @@ def test_agent_config_validates_reasoning_level_and_coding_tools() -> None:
     with pytest.raises(ValidationError):
         AgentModelConfig(thinkingLevel="")
     assert AgentConfig(coding_tools=True).coding_tools is True
-    assert AgentConfig().coding_tools is False
+    assert AgentConfig().coding_tools is True

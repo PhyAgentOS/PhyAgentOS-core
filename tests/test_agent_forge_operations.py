@@ -88,6 +88,7 @@ class MockGateway:
             "demo.session": True,
         }
         self.action_behavior = "accept"
+        self.invoke_timeout_limit: int | None = None
         self.action_complete_after_status_polls: int | None = None
         self.action_completion_result: dict[str, Any] = {
             "status": "succeeded",
@@ -143,6 +144,18 @@ class MockGateway:
             if spec is None:
                 return httpx.Response(404, json={"ok": False, "msg": "unknown tool"})
             return _ok(spec)
+        if (
+            request.method == "POST"
+            and path.endswith(":invoke")
+            and self.invoke_timeout_limit is not None
+            and payload.get("timeout_ms", 0) > self.invoke_timeout_limit
+        ):
+            # Gateway 1.1.4 rejects the top-level deadline before assigning an ID.
+            message = (
+                "timeout_ms must not exceed configured tools.invoke_timeout_ms "
+                f"maximum {self.invoke_timeout_limit}"
+            )
+            return httpx.Response(400, json={"ok": False, "error": {"message": message}})
         if request.method == "POST" and path == "/tools/demo.query_endpoint/read:invoke":
             return _ok(
                 {
@@ -156,6 +169,8 @@ class MockGateway:
                 }
             )
         if request.method == "POST" and path == "/tools/demo.action:invoke":
+            if self.action_behavior == "transport_error":
+                raise httpx.ConnectError("connection failed", request=request)
             if self.action_behavior == "timeout":
                 raise httpx.ReadTimeout("no action reply", request=request)
             if self.action_behavior == "pre_dispatch_rejection":
@@ -658,6 +673,101 @@ async def test_pre_dispatch_rejection_can_be_retried(tmp_path: Path) -> None:
         await env.close()
 
 
+@pytest.mark.parametrize(
+    ("tool", "tool_id", "limit", "corrected"),
+    [
+        ("forge_tool_start_action", "demo.action", 60_000, 60_000),
+        ("forge_tool_start_action", "demo.action", 30_000, None),
+        ("forge_tool_query", "demo.query", 15_000, 15_000),
+    ],
+)
+async def test_timeout_limit_rejection_allows_corrected_call_in_same_task(
+    action_env: Env, tool: str, tool_id: str, limit: int, corrected: int | None
+) -> None:
+    env = action_env
+    env.gateway.invoke_timeout_limit = limit
+    task_id = await _create_task(env)
+    parameters = {"task_id": task_id, "tool_id": tool_id, "arguments": {}}
+    rejected = await _call(env, tool, {**parameters, "timeout_ms": 120_000})
+    assert rejected.is_error and rejected.details["status_code"] == 400
+    assert rejected.details["error_code"] is None
+    assert rejected.details["rejected_before_dispatch"]
+    assert rejected.details["execution"]["tool_id"] == tool_id
+    assert len(_posts(env.gateway)) == 1 and not env.gateway.invocations
+    record = env.ops.coordinator.get_task(task_id).execution_records[0]
+    assert record.status == "failed" and record.rejected_before_dispatch
+    assert record.invocation_id is None and record.attempt_id is None
+    assert "omit timeout_ms" in rejected.content[0]["text"].lower()
+
+    await env.ops.reconcile()
+    assert env.ops.coordinator.get_task(task_id).execution_records[0].status == "failed"
+    if corrected is not None:
+        parameters["timeout_ms"] = corrected
+    accepted = await _call(env, tool, parameters)
+    assert not accepted.is_error
+    posts = _posts(env.gateway)
+    assert [body.get("timeout_ms") for _, _, body in posts] == [120_000, corrected]
+    assert all(body["arguments"] == {} for _, _, body in posts)
+    if tool_id == "demo.action":
+        assert len(env.approval_requests) == 2
+        invocation_id = accepted.details["invocation_id"]
+        env.gateway.invocations[invocation_id]["phase"] = "succeeded"
+        await env.ops.coordinator.read_action(task_id, invocation_id)
+    assert (await env.ops.coordinator.finalize_task(task_id)).status == AgentTaskStatus.SUCCEEDED
+    await _create_task(env)
+
+
+@pytest.mark.parametrize(
+    ("status", "extra"),
+    [
+        (400, {"data": {"invocation_id": "inv_existing"}}),
+        (400, {"data": {"attempt_id": "attempt_existing"}}),
+        (400, {"invocation_id": "inv_existing", "data": {}}),
+        (400, {"error": {"attempt_id": "attempt_existing"}}),
+        (400, {"msg": "timeout_ms must not exceed configured tools.invoke_timeout_ms maximum 120000"}),
+        (400, {"error": {"code": "FORGE_TOOL_INVOKE_TIMEOUT"}}),
+        (400, {"message": "invalid response from downstream"}),
+        (408, {}),
+        (500, {}),
+    ],
+)
+async def test_ambiguous_gateway_failure_keeps_dispatch_guard(
+    tmp_path: Path, status: int, extra: dict[str, Any]
+) -> None:
+    class AmbiguousGateway(MockGateway):
+        def handler(self, request: httpx.Request) -> httpx.Response:
+            if request.method == "POST" and request.url.path == "/tools/demo.action:invoke":
+                self.requests.append((request.method, request.url.path, json.loads(request.content)))
+                return httpx.Response(
+                    status,
+                    json={
+                        "ok": False,
+                        "message": (
+                            "timeout_ms must not exceed configured tools.invoke_timeout_ms "
+                            "maximum 60000"
+                        ),
+                        **extra,
+                    },
+                )
+            return super().handler(request)
+
+    env = Env(tmp_path, AmbiguousGateway())
+    try:
+        task_id = await _create_task(env)
+        parameters = {"task_id": task_id, "tool_id": "demo.action", "arguments": {}}
+        failed = await _call(env, "forge_tool_start_action", {**parameters, "timeout_ms": 120_000})
+        assert failed.is_error
+        record = env.ops.coordinator.get_task(task_id).execution_records[0]
+        assert record.status == "unknown" and not record.rejected_before_dispatch
+        assert "omit timeout_ms" not in failed.content[0]["text"].lower()
+        assert (await _call(env, "forge_tool_start_action", parameters)).is_error
+        await env.ops.coordinator.finalize_task(task_id)
+        assert (await _call(env, "forge_task_create", {"task_description": "retry"})).is_error
+        assert len(_posts(env.gateway)) == 1
+    finally:
+        await env.close()
+
+
 @pytest.mark.asyncio
 async def test_task_and_shared_session_ownership(tmp_path: Path) -> None:
     gateway = MockGateway()
@@ -960,6 +1070,9 @@ async def test_tool_declarations_are_strict_and_task_bound(tmp_path: Path) -> No
         parameters = action.declaration()["parameters"]
         assert parameters["additionalProperties"] is False
         assert parameters["required"] == ["task_id", "tool_id", "arguments"]
+        hint = parameters["properties"]["timeout_ms"]["description"]
+        assert "omit" in hint.lower() and "tools.invoke_timeout_ms" in hint
+        assert "observation" in hint.lower()
         session = env.ops.get("forge_tool_start_session")
         assert session is not None
         assert session.declaration()["parameters"]["properties"]["ownership"] == {
@@ -1634,7 +1747,7 @@ async def _start_demo_action(env: Env, task_id: str) -> Any:
     )
 
 
-@pytest.mark.parametrize("loss", ["timeout", "lost_response"])
+@pytest.mark.parametrize("loss", ["timeout", "transport_error", "lost_response"])
 async def test_unresolved_action_blocks_new_task_after_restart(
     tmp_path: Path, action_env: Env, loss: str
 ) -> None:
@@ -1646,6 +1759,7 @@ async def test_unresolved_action_blocks_new_task_after_restart(
     assert failed.status == AgentTaskStatus.FAILED
     record = failed.execution_records[0]
     assert record.status == "unknown" and not record.terminal
+    assert not record.rejected_before_dispatch
 
     other = Env(tmp_path, env.gateway, origin_session_key="another_conversation")
     try:
@@ -1661,6 +1775,7 @@ async def test_unresolved_action_blocks_new_task_after_restart(
             await env.ops.coordinator.read_action(task_id, record.invocation_id)
             assert not env.invocations and not env.bindings
         else:
+            assert "verify device state" in blocked.content[0]["text"]
             # An explicitly replaced generation has a different invocation namespace.
             other.runtime.runtime_instance_id = "new_runtime"
         await _create_task(other)

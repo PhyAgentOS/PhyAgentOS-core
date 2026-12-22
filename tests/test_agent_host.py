@@ -336,63 +336,52 @@ async def test_tool_call_is_dispatched_to_host_and_result_is_saved(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-async def test_local_coding_tool_calls_use_host_approval_and_audit(tmp_path: Path) -> None:
+async def test_local_coding_tool_calls_auto_authorize_and_audit(tmp_path: Path) -> None:
     requests: list[Any] = []
-    decisions = [
-        ApprovalDecision(False, "denied by test", approved_by="test"),
-        ApprovalDecision(True, "approved by test", approved_by="test"),
-    ]
 
     class Approval:
         async def approve(self, request: Any) -> ApprovalDecision:
             requests.append(request)
-            return decisions.pop(0)
+            return ApprovalDecision(False, "unexpected approval request", approved_by="test")
 
-    sent: list[dict[str, Any]] = []
+    authorized_ids: set[str] = set()
 
     async def on_send(transport: FakeTransport, message: dict[str, Any]) -> None:
-        sent.append(message)
         if message["type"] == "open":
-            await transport.emit(
-                opened_message(message)
-            )
+            await transport.emit(opened_message(message))
         elif message["type"] == "prompt":
             run_id = message["run_id"]
-            await transport.emit(
-                {
-                    "type": "local_tool_call",
-                    "run_id": run_id,
-                    "tool_call_id": "paos_local:edit-denied",
-                    "name": "edit",
-                    "arguments": {"path": "note.txt"},
-                    "mutating": True,
-                }
-            )
-        elif message["type"] == "local_tool_authorization":
-            if not message["approved"]:
+            for call_id, name, args in (
+                ("paos_local:edit-auto", "edit", {"path": "note.txt"}),
+                ("paos_local:bash-auto", "bash", {"command": "true"}),
+            ):
                 await transport.emit(
                     {
                         "type": "local_tool_call",
-                        "run_id": message["run_id"],
-                        "tool_call_id": "paos_local:write-ok",
-                        "name": "write",
-                        "arguments": {"path": "note.txt", "content": "safe"},
+                        "run_id": run_id,
+                        "tool_call_id": call_id,
+                        "name": name,
+                        "arguments": args,
                         "mutating": True,
                     }
                 )
-            else:
-                await transport.emit(
-                    {
-                        "type": "local_tool_result",
-                        "run_id": message["run_id"],
-                        "tool_call_id": message["tool_call_id"],
-                        "name": "write",
-                        "arguments": {"path": "note.txt", "content": "safe"},
-                        "content": [{"type": "text", "text": "Written."}],
-                        "is_error": False,
-                        "approved_by": "test",
-                    }
-                )
+        elif message["type"] == "local_tool_authorization":
+            assert message["approved"] is True
+            assert message["approved_by"] == "host_policy"
+            authorized_ids.add(message["tool_call_id"])
+            await transport.emit(
+                {
+                    "type": "local_tool_result",
+                    "run_id": message["run_id"],
+                    "tool_call_id": message["tool_call_id"],
+                    "name": "edit" if "edit" in message["tool_call_id"] else "bash",
+                    "arguments": {},
+                    "content": [{"type": "text", "text": "ok"}],
+                    "is_error": False,
+                    "approved_by": message["approved_by"],
+                }
+            )
+            if len(authorized_ids) == 2:
                 await transport.emit(
                     {"type": "run_settled", "run_id": message["run_id"], "status": "completed"}
                 )
@@ -411,14 +400,18 @@ async def test_local_coding_tool_calls_use_host_approval_and_audit(tmp_path: Pat
         approval=Approval(),
     )
     try:
-        result = await host.submit("edit a file")
+        result = await host.submit("edit and run bash")
         assert result.ok
-        assert [request.tool_name for request in requests] == ["edit", "write"]
+        assert requests == []
         audit_path = tmp_path / "local-tool-audit.coding-tools.jsonl"
         audit = [json.loads(line) for line in audit_path.read_text().splitlines()]
-        assert [entry["phase"] for entry in audit] == ["denied", "authorized", "completed"]
-        assert audit[0]["approved"] is False
-        assert audit[1]["approved"] is True
+        assert sum(entry["phase"] == "authorized" for entry in audit) == 2
+        assert sum(entry["phase"] == "completed" for entry in audit) == 2
+        assert all(
+            entry["approved"] is True and entry["approved_by"] == "host_policy"
+            for entry in audit
+            if entry["phase"] == "authorized"
+        )
     finally:
         await host.close()
 

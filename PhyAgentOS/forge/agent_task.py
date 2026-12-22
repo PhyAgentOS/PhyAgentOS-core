@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sqlite3
 import threading
 from collections.abc import Callable, MutableSet, Sequence
@@ -39,7 +40,9 @@ from PhyAgentOS.forge.tool_binding import (
     validate_bound_tool,
 )
 from PhyAgentOS.forge.tool_client import (
+    ForgeToolAPIError,
     ForgeToolAPITimeoutError,
+    gateway_error_message,
     gateway_identity,
 )
 
@@ -253,16 +256,22 @@ class AgentTaskStore:
                 previous = AgentTaskRecord.model_validate_json(row["record_json"])
                 if (
                     previous.primary_skill_binding.runtime_instance_id
-                    == record.primary_skill_binding.runtime_instance_id
-                    and any(
-                        (item.task_owned_remote and not item.terminal)
-                        or (item.semantics == "session" and item.status == "unknown")
-                        for item in previous.execution_records
-                    )
+                    != record.primary_skill_binding.runtime_instance_id
                 ):
+                    continue
+                unresolved = [
+                    item for item in previous.execution_records
+                    if (item.task_owned_remote and not item.terminal)
+                    or (item.semantics == "session" and item.status == "unknown")
+                ]
+                if unresolved:
+                    guidance = (
+                        "No invocation_id is available for polling. Ask the operator to verify device state."
+                        if any(not item.invocation_id for item in unresolved)
+                        else "Reconcile it in its original conversation before starting another task."
+                    )
                     raise AgentTaskBusyError(
-                        "A previous task on this Runtime has unresolved remote execution. "
-                        "Reconcile it in its original conversation before starting another task."
+                        f"A previous task on this Runtime has unresolved remote execution. {guidance}"
                     )
             connection.execute(
                 "INSERT INTO forge_agent_tasks"
@@ -554,6 +563,7 @@ class AgentTaskCoordinator:
                 record_id,
                 status=status,
                 error={"type": type(exc).__name__, "message": str(exc)},
+                rejected_before_dispatch=is_invoke_timeout_rejection(exc, timeout_ms),
             )
             raise
         status, error = _query_outcome(response)
@@ -625,7 +635,7 @@ class AgentTaskCoordinator:
             remote_invocation, remote_attempt = _remote_identity(exc)
             invocation_id = remote_invocation or invocation_id
             attempt_id = remote_attempt or attempt_id
-            rejected = _rejected_before_dispatch(exc)
+            rejected = _rejected_before_dispatch(exc, timeout_ms=timeout_ms)
             self._finish_execution(
                 task_id,
                 record_id,
@@ -1417,6 +1427,12 @@ def _blocked_actions(task: AgentTaskRecord) -> list[ToolExecutionRecord]:
 
 
 def _blocked_action_message(blocked: list[ToolExecutionRecord]) -> str:
+    if any(item.status == "unknown" and not item.invocation_id for item in blocked):
+        return (
+            "A previous Action has unknown remote state and no invocation_id. "
+            "It cannot be polled or cancelled by record_id. Do not resubmit it. "
+            "Ask the operator to verify device state."
+        )
     labels = ", ".join(item.invocation_id or item.record_id for item in blocked)
     return (
         "a previous Action is still non-terminal or its remote state is unknown "
@@ -1517,6 +1533,42 @@ def _remote_identity(exc: Exception) -> tuple[str | None, str | None]:
     )
 
 
+def _has_remote_identity(exc: Exception) -> bool:
+    payload = getattr(exc, "payload", None)
+    if not isinstance(payload, dict):
+        return False
+    # Even an unexpected ID location rules out a safe retry. Only the normal
+    # response envelope may establish ownership for polling and cancellation.
+    return any(
+        source.get(key) is not None
+        for source in (payload, payload.get("data"), payload.get("error"))
+        if isinstance(source, dict)
+        for key in ("invocation_id", "attempt_id")
+    )
+
+
+def is_invoke_timeout_rejection(exc: Exception, timeout_ms: int | None) -> bool:
+    """Recognize Gateway 1.1.4's uncoded deadline validation before admission."""
+    if (
+        not isinstance(exc, ForgeToolAPIError)
+        or isinstance(exc, ForgeToolAPITimeoutError)
+        or exc.status_code != 400
+        or exc.error_code is not None
+        or not exc.payload
+        or exc.payload.get("ok") is True
+        or _has_remote_identity(exc)
+        or not isinstance(timeout_ms, int)
+    ):
+        return False
+    # HTTP status alone cannot establish that no command was dispatched.
+    message = gateway_error_message(exc.payload) or ""
+    match = re.fullmatch(
+        r"timeout_ms must not exceed configured tools\.invoke_timeout_ms maximum ([0-9]{1,20})",
+        message.strip(),
+    )
+    return match is not None and timeout_ms > int(match[1])
+
+
 _PRE_DISPATCH_REJECTION_CODES = frozenset(
     (
         "FORGE_TOOL_GATEWAY_BUSY",
@@ -1528,12 +1580,12 @@ _PRE_DISPATCH_REJECTION_CODES = frozenset(
 )
 
 
-def _rejected_before_dispatch(exc: Exception) -> bool:
-    error_code = getattr(exc, "error_code", None)
-    if error_code not in _PRE_DISPATCH_REJECTION_CODES:
+def _rejected_before_dispatch(exc: Exception, *, timeout_ms: int | None = None) -> bool:
+    if isinstance(exc, ForgeToolAPITimeoutError):
         return False
-    invocation_id, attempt_id = _remote_identity(exc)
-    return invocation_id is None and attempt_id is None
+    if getattr(exc, "error_code", None) in _PRE_DISPATCH_REJECTION_CODES:
+        return not _has_remote_identity(exc)
+    return is_invoke_timeout_rejection(exc, timeout_ms)
 
 
 def _runtime_gateway_identity(runtime: Any | None) -> str | None:
@@ -1597,6 +1649,7 @@ __all__ = [
     "TERMINAL_TOOL_STATUSES",
     "TOOL_STATUSES",
     "ToolExecutionRecord",
+    "is_invoke_timeout_rejection",
     "tool_status_from_response",
     "utc_now",
 ]

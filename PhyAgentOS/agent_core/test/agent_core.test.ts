@@ -1075,7 +1075,7 @@ test("runs an openai-compatible model turn with PAOS headers", async () => {
 		assert.equal(captured.length, 1);
 		assert.equal(captured[0]?.url, "http://model.test/v1/chat/completions");
 		assert.equal(captured[0]?.headers.get("authorization"), "Bearer core-secret");
-		assert.equal(captured[0]?.headers.get("user-agent"), "paos-agent/1.2.0.post2");
+		assert.equal(captured[0]?.headers.get("user-agent"), "paos-agent/1.2.0.post3");
 	} finally {
 		await harness.close();
 		globalThis.fetch = previousFetch;

@@ -40,8 +40,8 @@ class ModelConfig:
     api_key_env: str | None = "DEEPSEEK_API_KEY"
     temperature: float | None = None
     max_tokens: int | None = None
-    context_window: int | None = None
-    reserve_tokens: int | None = None
+    context_window: int | None = 1048576
+    reserve_tokens: int | None = 248576
     keep_recent_tokens: int | None = None
     reasoning: bool | None = None
     thinking_level: str | None = None

@@ -39,8 +39,8 @@ class AgentModelConfig(Base):
     api_key_env: str | None = "DEEPSEEK_API_KEY"
     temperature: float | None = None
     max_tokens: int | None = None
-    context_window: int | None = None
-    reserve_tokens: int | None = None
+    context_window: int | None = 1048576
+    reserve_tokens: int | None = 248576
     keep_recent_tokens: int | None = None
     reasoning: bool | None = None
     thinking_level: str | None = None
@@ -105,7 +105,7 @@ class AgentConfig(Base):
 
     system_prompt: str | None = None
     conversation_dir: str | None = None
-    coding_tools: bool = False
+    coding_tools: bool = True
     model: AgentModelConfig = Field(default_factory=AgentModelConfig)
 
     @model_validator(mode="before")

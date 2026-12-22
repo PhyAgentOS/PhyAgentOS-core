@@ -69,6 +69,13 @@ POST /invocations/{invocation_id}/cancel
 ```
 
 Result HTTP 202 表示 pending。Cancel HTTP 200/202 表示取消请求已处理或接受，不证明停止。
+
+Query 和 Action 可省略顶层参数 `timeout_ms`，使用 Gateway 默认值。该参数受
+`tools.invoke_timeout_ms` 限制，无法延长 Host 的观察时间。若 Gateway 1.1.4 明确返回
+HTTP 400 提示该参数超限，且未分配调用或尝试编号，PAOS 将该次请求记为派发前拒绝
+（`failed`、`rejected_before_dispatch=true`）。可在原任务内省略该参数或调低到上限以内
+重新提交。Action 仍须通过审批。
+
 PAOS 在提交前记录动作意图和 caller ID。超时或传输错误会留下 `unknown` 记录。
 本地任务可以按失败结算，但 PAOS 仍会保留远端引用，在同一 Runtime 实例上阻止创建新任务。
 

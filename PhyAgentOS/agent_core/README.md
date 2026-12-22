@@ -82,12 +82,13 @@ bound `conversation_id` and `core_session_id` plus an optional cursor and
 `max_entries`/`max_bytes` bounds (Core defaults: 20 entries and 8 MiB; caps: 200
 entries and 32 MiB). Export returns full model messages including thinking,
 tool calls, and tool-result details; it never modifies Host display history or
-Core model context, and leaves the session files untouched. Built-in coding tools are disabled unless `coding_tools` is true;
+Core model context, and leaves the session files untouched. PAOS Host enables built-in coding tools by default (`coding_tools` true);
 when enabled, every local tool call is reported to the Host and written to a
-per-conversation `*.coding-tools.jsonl` audit file. Read-only tools are Host-audited
-without approval; `bash`, `edit`, and `write` require approval for each direct or
-nested call (including calls made from code-mode scripts). These local operations remain
-separate from the Forge AgentTask journal, which records Gateway task operations.
+per-conversation `*.coding-tools.jsonl` audit file. All local coding tools,
+including `bash`, `edit`, and `write` (direct or nested in code-mode scripts),
+are auto-authorized by the Host without per-call interactive prompts. These local
+operations remain separate from the Forge AgentTask journal, which records Gateway
+task operations.
 Skills, prompt templates,
 extensions, and built-in MCP/codemode/tool-search extensions load from the PAOS
 `agent_dir` (`mcp.json`, `skills/`, `extensions/`, `prompts/`, `models.json`,

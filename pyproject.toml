@@ -1,6 +1,6 @@
 [project]
 name = "PhyAgentOS-ai"
-version = "1.2.0.post2"
+version = "1.2.0.post3"
 description = "Forge and Skill runtime CLI for PhyAgentOS"
 readme = "README.md"
 requires-python = ">=3.11"

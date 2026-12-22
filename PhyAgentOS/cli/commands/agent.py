@@ -38,12 +38,12 @@ def agent_chat(
     context_window: int | None = typer.Option(
         None,
         "--context-window",
-        help="Model context window in tokens (default: 128000)",
+        help="Model context window in tokens (default: 1048576)",
     ),
     reserve_tokens: int | None = typer.Option(
         None,
         "--reserve-tokens",
-        help="Compact history when context tokens exceed contextWindow - reserveTokens (default: 16384)",
+        help="Compact history when context tokens exceed contextWindow - reserveTokens (default: 248576)",
     ),
     keep_recent_tokens: int | None = typer.Option(
         None,
@@ -60,12 +60,13 @@ def agent_chat(
         "--thinking-level",
         help="Reasoning level (off, minimal, low, medium, high, xhigh, max)",
     ),
-    coding_tools: bool = typer.Option(
-        False,
-        "--coding-tools",
+    coding_tools: bool | None = typer.Option(
+        None,
+        "--coding-tools/--no-coding-tools",
         help=(
-            "Enable built-in coding tools (read, bash, edit, write, grep, find, ls) "
-            "in the task workspace; file changes and shell calls require Host approval"
+            "Enable or disable built-in coding tools (read, bash, edit, write, grep, "
+            "find, ls) in the task workspace (default: enabled via agentHost.codingTools); "
+            "local coding tools run without per-call approval prompts"
         ),
     ),
     fake_response: list[str] | None = typer.Option(
@@ -162,7 +163,9 @@ def agent_chat(
         if thinking_level is not None
         else settings.model.thinking_level
     )
-    selected_coding_tools = coding_tools or settings.coding_tools
+    selected_coding_tools = (
+        settings.coding_tools if coding_tools is None else coding_tools
+    )
     try:
         if model_input is not None:
             configured_input = normalize_model_input_modalities(

@@ -40,7 +40,7 @@ PhyAgentOS 把具身智能体拆成 **Agentic Runtime** 和 **Physical Execution
 | 层面 | 主要能力 |
 | --- | --- |
 | **Agentic Runtime** | 接入 OpenAI-compatible（DeepSeek、OpenAI、OpenRouter、自定义端点）与内置模型 provider，支持 `models.json` 和本地 `fake` 测试模式。提供流式输出、推理等级、会话持久化、重启恢复和上下文压缩。 |
-| **工具与确认** | Host 负责桥接 Skill 工具、Forge 工具、`image` 图像工具和可选的 `--coding-tools`。安装或启停 Skill、发起 Action/Session、本地写文件和执行 Shell 都需要终端人工确认，非交互模式会直接拒绝。 |
+| **工具与确认** | Host 负责桥接 Skill 工具、Forge 工具、`image` 图像工具和内置编码工具（`--coding-tools`，默认开启）。安装或启停 Skill、发起 Action/Session 需要终端人工确认，非交互模式会拒绝；本地编码工具（`bash`、`edit`、`write` 等）执行时不逐条弹窗审批。 |
 | **Physical Execution** | 从 Resource Registry、静态索引或本地包安装 Skill Bundle，按 Skill lock 里的 SHA-256 校验并安装对应版本的 Forge Node。 |
 | **运行与接口** | 每次只显式启动一个 Skill profile 的 Dora dataflow，Gateway URL 只从当前活动的 Skill manifest 读取。Discovery、context、Query、Action 和 Session 共用一套 HTTP 接口，每次调用带独立的 invocation 标识。 |
 
@@ -108,7 +108,7 @@ export PAOS_RESOURCE_REGISTRY_URL=https://paos-resource-platform.dev.x-era.com
     "url": "https://paos-resource-platform.dev.x-era.com"
   },
   "agentHost": {
-    "codingTools": false,
+    "codingTools": true,
     "model": {
       "provider": "openai-compatible",
       "model": "deepseek-chat",
@@ -132,10 +132,10 @@ paos agent -c <conversation-id>
 # 单次执行（非交互，需要提前配好凭据）
 paos agent -m "列出已安装的 Skill，说说哪些能力现在可用"
 
-# 临时换模型，或打开本地编码工具
+# 临时换模型（本地编码工具默认开启）
 paos agent --provider openai-compatible --model <model-id> --base-url <url> --api-key-env <ENV_NAME>
 paos agent --model-input text,image --thinking-level medium
-paos agent --coding-tools
+paos agent --no-coding-tools  # 不想用时关闭本地编码工具
 ```
 
 对话里支持两个指令，`/compact [instructions]` 用于手动压缩上下文，`/exit`（或 `/quit`）用于退出。
@@ -145,7 +145,7 @@ paos agent --coding-tools
 工具与确认规则如下。
 - Skill 管理工具中，`forge_skill_list`、`search`、`inspect`、`read`、`doctor` 和 `forge_runtime_status`、`logs` 都是只读的。`forge_skill_install`、`forge_runtime_start`、`forge_runtime_stop` 需要终端确认。
 - Forge 工具只在有活动 Skill Runtime 时才会挂出来，包含只读查询和任务绑定的 `forge_tool_*`、`forge_task_*`。发起 Action 或 Session 必须经过终端确认。
-- 内置 `image` 工具可以把本地图片喂给视觉模型。加上 `--coding-tools` 会多出 `read`、`bash`、`edit`、`write`、`grep`、`find`、`ls`，其中写文件和 Shell 命令每次执行都要确认。
+- 内置 `image` 工具可以把本地图片喂给视觉模型。本地编码工具（`read`、`bash`、`edit`、`write`、`grep`、`find`、`ls`）默认开启（配置 `agentHost.codingTools`，可用 `--no-coding-tools` 关闭），执行时不逐条确认，每次调用都会写入 Host 本地审计文件。
 - `paos agent -m` 等非交互模式没有确认入口，所有需要确认的操作都会被拒绝。
 
 会话和扩展文件默认在 `~/.PhyAgentOS/agent/`，里面有 `auth.json`、`conversations/`、`sessions/`，需要的话也可以放 `models.json`、`mcp.json`、`skills/`、`extensions/`、`prompts/`。

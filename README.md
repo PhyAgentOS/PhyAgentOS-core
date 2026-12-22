@@ -41,7 +41,7 @@ This repository ships the built-in PAOS Agent (Python Host and Node.js/TypeScrip
 | Layer | Capabilities |
 | --- | --- |
 | **Agentic Runtime** | Connects to OpenAI-compatible endpoints (DeepSeek, OpenAI, OpenRouter, custom URLs) and built-in model providers, with `models.json` and a local `fake` test mode. Supports streaming, reasoning levels, persistent sessions, restart recovery, and context compaction. |
-| **Tools & approval** | The Host bridges Skill tools, Forge tools, the `image` tool, and optional `--coding-tools`. Installing or starting/stopping Skills, launching Actions or Sessions, writing local files, and running shell commands require interactive terminal approval and are denied in non-interactive mode. |
+| **Tools & approval** | The Host bridges Skill tools, Forge tools, the `image` tool, and built-in coding tools (`--coding-tools`, enabled by default). Installing or starting/stopping Skills and launching Actions or Sessions require interactive terminal approval and are denied in non-interactive mode; local coding tools (`bash`, `edit`, `write`, etc.) run without per-call approval prompts. |
 | **Physical Execution** | Installs Skill Bundles from a Resource Registry, static index, or local archive, and verifies and installs locked Forge Node archives against the SHA-256 digest in the Skill lock. |
 | **Runtime & API** | Only one explicitly started Skill profile owns the Dora dataflow, and its manifest is the sole source of the Gateway URL. Discovery, context, Query, Action, and Session share one HTTP contract with explicit invocation IDs. |
 
@@ -109,7 +109,7 @@ Example config (keys accept both camelCase and snake_case, and legacy top-level 
     "url": "https://paos-resource-platform.dev.x-era.com"
   },
   "agentHost": {
-    "codingTools": false,
+    "codingTools": true,
     "model": {
       "provider": "openai-compatible",
       "model": "deepseek-chat",
@@ -133,10 +133,10 @@ paos agent -c <conversation-id>
 # Single-shot run (non-interactive, requires credentials)
 paos agent -m "List installed Skills and tell me which capabilities are ready"
 
-# Override model settings or enable local coding tools
+# Override model settings (local coding tools are enabled by default)
 paos agent --provider openai-compatible --model <model-id> --base-url <url> --api-key-env <ENV_NAME>
 paos agent --model-input text,image --thinking-level medium
-paos agent --coding-tools
+paos agent --no-coding-tools  # disable local coding tools when not wanted
 ```
 
 Two slash commands are available in interactive chat, `/compact [instructions]` to compact the context manually and `/exit` (or `/quit`) to leave.
@@ -146,7 +146,7 @@ Other common flags include `--context-window`, `--reserve-tokens`, `--keep-recen
 Tool and approval rules:
 - For Skill management, `forge_skill_list`, `search`, `inspect`, `read`, `doctor`, and `forge_runtime_status`, `logs` are read-only. `forge_skill_install`, `forge_runtime_start`, and `forge_runtime_stop` require terminal approval.
 - Forge tools are exposed only while a Skill runtime is active, covering read-only queries and task-bound `forge_tool_*` and `forge_task_*` operations. Starting an Action or Session requires terminal approval.
-- The built-in `image` tool loads local images for vision models. Enabling `--coding-tools` adds `read`, `bash`, `edit`, `write`, `grep`, `find`, and `ls`, and file writes and shell commands require approval on every call.
+- The built-in `image` tool loads local images for vision models. Local coding tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`) are enabled by default (config `agentHost.codingTools`, `--no-coding-tools` to disable) and run without per-call approval prompts; every call is written to the Host local audit file.
 - Non-interactive runs such as `paos agent -m` have no approval prompt, so any operation requiring approval is denied.
 
 Conversations and extensions live under `~/.PhyAgentOS/agent/` (`auth.json`, `conversations/`, `sessions/`), where you can also place `models.json`, `mcp.json`, `skills/`, `extensions/`, and `prompts/`.
