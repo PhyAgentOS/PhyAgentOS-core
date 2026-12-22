@@ -287,6 +287,8 @@ def agent_chat(
     else:
         console.print("[dim]Skill management tools enabled.[/dim]")
 
+    chat = AgentChatTUI(console)
+
     async def approve_skill_request(request):
         skill_name = getattr(request, "skill_name", None)
         profile = getattr(request, "profile", None)
@@ -343,11 +345,11 @@ def agent_chat(
                 if request.action == "execute_local_tool"
                 else "Skill"
             )
-            approved = await asyncio.to_thread(
-                typer.confirm,
-                f"Allow {subject} {request.action}?",
-                default=False,
-            )
+            prompt = f"Allow {subject} {request.action}?"
+            if message is None:
+                approved = await chat.confirm(prompt)
+            else:
+                approved = await asyncio.to_thread(typer.confirm, prompt, default=False)
         except (EOFError, KeyboardInterrupt):
             approved = False
         return ApprovalDecision(
@@ -386,8 +388,9 @@ def agent_chat(
                 state_store=state_store,
                 task_workspace=task_workspace,
                 coding_tools=selected_coding_tools,
+                cleanup_timeout_s=60.0,
             )
-            exit_code = await AgentChatTUI(console).run(host, message)
+            exit_code = await chat.run(host, message)
             if exit_code:
                 raise typer.Exit(exit_code)
         except WorkerStartError as error:
@@ -401,6 +404,8 @@ def agent_chat(
         finally:
             if host is not None:
                 await host.close()
+                if host.cleanup_warning:
+                    console.print(host.cleanup_warning, style="yellow", markup=False)
             for client in registry.clients_for_close():
                 await client.close()
 

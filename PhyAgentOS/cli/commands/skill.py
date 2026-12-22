@@ -406,3 +406,98 @@ def skill_stop(
     console.print(
         f"[green]✓[/green] Skill [cyan]{state.skill_name}[/cyan] is {state.status}"
     )
+
+
+@skill_app.command("reconcile")
+def skill_reconcile(
+    skill_name: str = typer.Argument(..., help="Skill whose execution journal to inspect"),
+    cancel_task: str | None = typer.Option(None, "--cancel-task", help="Confirm ordered task cleanup"),
+    retire_task: str | None = typer.Option(None, "--retire-task", help="Close a stale local task after retiring its Runtime"),
+    wait_seconds: float = typer.Option(60.0, min=0.1, help="Maximum time to wait for stops"),
+):
+    """Reconcile via GET. Only a terminal operator can request cross-conversation cleanup."""
+    import asyncio
+
+    from PhyAgentOS.cli.commands.agent_setup import can_prompt
+    from PhyAgentOS.config.paths import get_data_subdir
+    from PhyAgentOS.forge.agent_task import AgentTaskCoordinator, AgentTaskStore
+    from PhyAgentOS.forge.task_recovery import reconcile_runtime_references
+    from PhyAgentOS.skill_runtime.catalog import SkillCatalog
+    from PhyAgentOS.skill_runtime.integration import _make_active_runtime
+    from PhyAgentOS.skill_runtime.locking import SkillOperationLock
+    from PhyAgentOS.skill_runtime.state import RuntimeStateStore
+
+    states = RuntimeStateStore()
+    tasks = AgentTaskStore(get_data_subdir("agent"))
+    task_id = cancel_task or retire_task
+    if cancel_task and retire_task:
+        raise typer.BadParameter("Choose one of --cancel-task and --retire-task")
+
+    async def recover() -> None:
+        if not task_id:
+            report = await reconcile_runtime_references(skill_name, states=states, tasks=tasks)
+            for item in report.unresolved:
+                console.print(item, markup=False)
+            for item in tasks.list_tasks():
+                if item.primary_skill_binding.skill_name == skill_name and (
+                    not item.terminal or any(r.task_owned_remote and not r.terminal for r in item.execution_records)
+                ):
+                    console.print(
+                        f"{item.task_id}  {item.status.value}  conversation={item.origin_session_key}",
+                        markup=False,
+                    )
+            console.print(f"Released {len(report.released_bindings)} task binding(s).")
+            return
+
+        task = tasks.get(task_id)
+        if task.primary_skill_binding.skill_name != skill_name:
+            raise ValueError("Task belongs to a different Skill")
+        if not can_prompt():
+            raise ValueError("Task cleanup requires an interactive terminal")
+        operation = (
+            "Mark the old task failed locally after independently verifying device state"
+            if retire_task else "Cancel task-owned operations"
+        )
+        if not typer.confirm(
+            f"{operation} for {skill_name} task {task_id} (conversation {task.origin_session_key})?"
+        ):
+            raise typer.Abort()
+        with SkillOperationLock(states.root, skill_name):
+            state = states.load(skill_name)
+            if state is None:
+                raise ValueError("No Runtime state to verify")
+            if retire_task:
+                if (state.runtime_instance_id == task.primary_skill_binding.runtime_instance_id
+                        and state.status != "stopped"):
+                    raise ValueError("The original Runtime has not been retired")
+                tasks.retire_task(task_id)
+                console.print("Local task retired. Original execution evidence retained.")
+                return
+            if state.status != "running" or not state.gateway_identity:
+                raise ValueError("Task cleanup requires the original running Runtime and Gateway")
+            runtime = _make_active_runtime(SkillCatalog().get(skill_name), state, states)
+            try:
+                coordinator = AgentTaskCoordinator(
+                    workspace=tasks.workspace, store=tasks, client=runtime.client, runtime=runtime,
+                    runtime_invocation_ids=runtime.invocation_ids,
+                    runtime_session_ids=runtime.session_ids,
+                    runtime_task_binding_ids=runtime.task_binding_ids,
+                )
+                result = await coordinator.cancel_and_wait(
+                    task_id, reason="terminal_operator", timeout_s=wait_seconds
+                )
+            finally:
+                await runtime.client.close()
+        console.print(f"{result.task_id}: {result.status.value}")
+        if any(item.task_owned_remote and not item.terminal for item in result.execution_records):
+            raise RuntimeError(
+                "Execution unresolved. Check device state and repeat cleanup when possible. "
+                "Do not resubmit the task."
+            )
+
+    try:
+        asyncio.run(recover())
+    except (typer.Abort, typer.Exit):
+        raise
+    except Exception as error:
+        command_error(error)

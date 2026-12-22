@@ -1075,7 +1075,7 @@ test("runs an openai-compatible model turn with PAOS headers", async () => {
 		assert.equal(captured.length, 1);
 		assert.equal(captured[0]?.url, "http://model.test/v1/chat/completions");
 		assert.equal(captured[0]?.headers.get("authorization"), "Bearer core-secret");
-		assert.equal(captured[0]?.headers.get("user-agent"), "paos-agent/1.2.0.post3");
+		assert.equal(captured[0]?.headers.get("user-agent"), "paos-agent/1.2.0.post4");
 	} finally {
 		await harness.close();
 		globalThis.fetch = previousFetch;
@@ -2618,5 +2618,94 @@ test("does not persist the action verification cue or reattach it on later turns
 	} finally {
 		await harness.close();
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("legacy Skill aliases use the same local approval, audit and workspace after refresh", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "paos-legacy-"));
+	const harness = createHarness();
+	try {
+		mkdirSync(join(dir, "results"));
+		const path = "results/score.txt";
+		const calls = [
+			{ id: "w", name: "write_file", arguments: { path, content: "zero\nzero" } },
+			{ id: "e", name: "edit_file", arguments: { path, old_text: "zero", new_text: "one", replace_all: true } },
+			{ id: "r", name: "read_file", arguments: { path, offset: 2, limit: 1 } },
+			{ id: "l", name: "list_dir", arguments: { path: "results", max_entries: 2 } },
+			{ id: "tree", name: "list_dir", arguments: { path: ".", recursive: true, max_entries: 20 } },
+			{ id: "x", name: "exec", arguments: { working_dir: "results", command: "cat score.txt", timeout: 5 } },
+			{ id: "d", name: "write_file", arguments: { path, content: "denied" } },
+		];
+		await harness.send(openMessage([
+			...calls.map((call) => ({ toolCalls: [call] })), { text: "done" },
+		], { cwd: dir, agent_dir: join(dir, ".paos-agent"), coding_tools: true }));
+		await harness.send({ type: "refresh", tools: [echoTool], system_context: "benchmark" });
+		await harness.send(prompt("Check results", "legacy"));
+		for (const { id, name } of calls) {
+			const call = await harness.waitFor((e) => e.type === "local_tool_call" && e.tool_call_id === "paos_local:" + id);
+			assert.equal(call.type, "local_tool_call");
+			assert.equal(call.name, name);
+			assert.equal(call.mutating, ["w", "e", "x", "d"].includes(id));
+			if (call.mutating) {
+				await harness.send({
+					type: "local_tool_authorization", run_id: "legacy", tool_call_id: call.tool_call_id,
+					approved: id !== "d", approved_by: "test",
+				});
+			}
+			const result = await harness.waitFor((e) => e.type === "local_tool_result" && e.tool_call_id === call.tool_call_id);
+			assert.equal(result.type, "local_tool_result");
+			assert.equal(result.is_error, id === "d", JSON.stringify(result.content));
+			if (id === "r") assert.match(JSON.stringify(result.content), /2\| one/);
+			if (id === "x") assert.match(JSON.stringify(result.content), /one/);
+			if (id === "l" || id === "tree") assert.match(JSON.stringify(result.content), /score.txt/);
+		}
+		await harness.waitFor((event) => event.type === "run_settled");
+		assert.equal(readFileSync(join(dir, path), "utf8"), "one\none");
+	} finally {
+		await harness.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("read_file returns a complete single-line benchmark result or an explicit error", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "paos-result-"));
+	const harness = createHarness();
+	try {
+		const path = "result.json";
+		const json = JSON.stringify({ padding: "x".repeat(65_000), scored_count: 78213 });
+		writeFileSync(join(dir, path), json + "\r\n" + "z".repeat(128_001));
+		await harness.send(openMessage([
+			{ toolCalls: [{ name: "read_file", id: "score", arguments: { path } }] },
+			{ toolCalls: [{ name: "read_file", id: "oversize", arguments: { path, offset: 2 } }] },
+			{ text: "done" },
+		], { cwd: dir, agent_dir: join(dir, ".paos-agent"), coding_tools: true }));
+		await harness.send(prompt("Read the score", "benchmark"));
+		await harness.waitFor((event) => event.type === "run_settled");
+		const result = JSON.stringify(harness.requests[1].messages);
+		assert.ok(result.includes(JSON.stringify("1| " + json).slice(1, -1)));
+		assert.match(result, /offset=2/);
+		const error = await harness.waitFor((e) => e.type === "local_tool_result" && e.tool_call_id === "paos_local:oversize");
+		assert.equal(error.type, "local_tool_result");
+		assert.equal(error.is_error, true);
+		assert.match(JSON.stringify(error.content), /128,000/);
+	} finally {
+		await harness.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("disabling coding tools also disables legacy aliases", async () => {
+	const harness = createHarness();
+	try {
+		await harness.send(openMessage([
+			{ toolCalls: [{ name: "read_file", id: "legacy-read", arguments: { path: "result.json" } }] },
+			{ text: "done" },
+		], { coding_tools: false }));
+		await harness.send(prompt("read"));
+		await harness.waitFor((event) => event.type === "run_settled");
+		assert.equal(harness.events.some((e) => e.type === "local_tool_call"), false);
+		assert.match(JSON.stringify(harness.requests[1].messages), /Tool read_file not found/);
+	} finally {
+		await harness.close();
 	}
 });

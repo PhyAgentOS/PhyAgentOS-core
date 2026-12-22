@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from typing import TYPE_CHECKING
 
 from rich.console import Console
@@ -16,6 +17,40 @@ class AgentChatTUI:
 
     def __init__(self, console: Console | None = None) -> None:
         self.console = console or Console()
+        self._approval: asyncio.Future[bool] | None = None
+
+    async def confirm(self, prompt: str) -> bool:
+        """Use the chat's sole input reader for approval during an active turn."""
+        if self._approval is not None:
+            return False
+        self._approval = asyncio.get_running_loop().create_future()
+        try:
+            self.console.print(prompt + " [y/N] ", end="", markup=False)
+            return await self._approval
+        finally:
+            self._approval = None
+
+    async def _read_line(self) -> str:
+        # A blocked executor input() would hold asyncio.run open on Ctrl+C.
+        loop = asyncio.get_running_loop()
+        if sys.stdin.isatty() and sys.platform != "win32":
+            ready = loop.create_future()
+            fd = sys.stdin.fileno()
+
+            def readable() -> None:
+                if not ready.done():
+                    ready.set_result(None)
+
+            loop.add_reader(fd, readable)
+            try:
+                await ready
+            finally:
+                loop.remove_reader(fd)
+            line = sys.stdin.readline()
+            if not line:
+                raise EOFError
+            return line.rstrip("\n")
+        return await asyncio.to_thread(input, "")
 
     def show_session(self, host: AgentHost) -> None:
         """Show the conversation identity and the tools visible to it."""
@@ -33,39 +68,99 @@ class AgentChatTUI:
         if message is not None:
             return 0 if await self._submit(host, message) else 1
         self.console.print(
-            "[dim]Commands: /compact [instructions], /exit.[/dim]"
+            "Commands: /compact [instructions], /cancel, /pause (leave task running), /exit.",
+            style="dim", markup=False,
         )
-        while True:
-            try:
-                text = await asyncio.to_thread(input, "you> ")
-            except (EOFError, KeyboardInterrupt):
-                self.console.print()
-                break
-            stripped = text.strip()
-            if not stripped:
-                continue
-            if stripped in {"/exit", "/quit", "exit", "quit"}:
-                break
-            if stripped == "/compact" or stripped.startswith("/compact "):
-                instructions = stripped[len("/compact") :].strip() or None
-                result = await host.compact(instructions)
-                if result.ok:
-                    self.console.print("[dim]Compacted conversation history.[/dim]")
-                else:
-                    self.console.print(
-                        f"[red]Compaction failed: {result.error}[/red]"
-                    )
-                continue
-            await self._submit(host, text)
+        turn: asyncio.Task[bool] | None = None
+        reader: asyncio.Task[str] | None = None
+        try:
+            while True:
+                if turn is None:
+                    self.console.print("you> ", end="")
+                if reader is None:
+                    reader = asyncio.create_task(self._read_line())
+                if turn is not None:
+                    await asyncio.wait((reader, turn), return_when=asyncio.FIRST_COMPLETED)
+                    if turn.done():
+                        await turn
+                        turn = None
+                        continue
+                try:
+                    text = await reader
+                except (EOFError, KeyboardInterrupt):
+                    text = "/exit"
+                reader = None
+                stripped = text.strip()
+                if stripped == "/pause":
+                    await host.pause()
+                    self.console.print("Task retained. Resume with paos agent -c " + host.conversation_id)
+                    break
+                if stripped == "/cancel":
+                    if turn is not None:
+                        await host.abort()
+                        await self._finish_interrupted(turn)
+                        turn = None
+                        warning = host.cleanup_warning
+                    else:
+                        warning = await host.cancel_owned_task()
+                    self.console.print(warning or "No pending task in this conversation.", markup=False)
+                    continue
+                if stripped in {"/exit", "/quit", "exit", "quit"}:
+                    if turn is not None:
+                        if sys.stdin.isatty() or self._approval is not None:
+                            await host.abort()
+                        else:
+                            # Preserve the final turn of piped input.
+                            await turn
+                    break
+                if self._approval is not None:
+                    if not self._approval.done():
+                        self._approval.set_result(stripped.lower() in {"y", "yes"})
+                    continue
+                if not stripped:
+                    continue
+                if turn is not None:
+                    self.console.print("Turn in progress. Use /cancel or /pause.")
+                    continue
+                if stripped == "/compact" or stripped.startswith("/compact "):
+                    instructions = stripped[len("/compact") :].strip() or None
+                    result = await host.compact(instructions)
+                    if result.ok:
+                        self.console.print("[dim]Compacted conversation history.[/dim]")
+                    else:
+                        self.console.print(f"[red]Compaction failed: {result.error}[/red]")
+                    continue
+                turn = asyncio.create_task(self._submit(host, text))
+        except asyncio.CancelledError:
+            if turn is not None:
+                turn.cancel()
+                await asyncio.gather(turn, return_exceptions=True)
+                turn = None
+            raise
+        finally:
+            if reader is not None:
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+            if turn is not None:
+                await self._finish_interrupted(turn)
         return 0
+
+    @staticmethod
+    async def _finish_interrupted(turn: asyncio.Task[bool]) -> None:
+        # Give the Core a chance to settle normally, then drop a stuck reader.
+        if not turn.done():
+            await asyncio.wait((turn,), timeout=1)
+        if not turn.done():
+            turn.cancel()
+        await asyncio.gather(turn, return_exceptions=True)
 
     async def _submit(self, host: AgentHost, text: str) -> bool:
         result = await host.submit(text, on_text=self._stream_text)
         self.console.print()
-        if not result.ok:
+        if not result.ok and result.status != "aborted":
             self.console.print(f"[red]Run failed: {result.error}[/red]")
             return False
-        return True
+        return result.ok
 
     def _stream_text(self, delta: str) -> None:
         self.console.print(delta, end="", markup=False, highlight=False)

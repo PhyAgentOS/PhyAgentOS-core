@@ -79,8 +79,11 @@ this limit and supplies no invocation or attempt ID, PAOS records the request as
 with `rejected_before_dispatch=true`. Submit a corrected request in the same task by omitting
 the field or reducing it to the limit or below. Actions still require approval.
 
-PAOS records the Action intent and caller ID before dispatch. A timeout or transport error leaves
-an `unknown` record. The task may close locally as failed, but PAOS retains remote references and
+PAOS records the Action intent and caller ID before dispatch. If an Action or Session cannot
+obtain a connection before the transport takes the body, PAOS records `failed` with
+`rejected_before_dispatch=true`. You can retry in the same task or cancel it.
+A timeout or transport error after the handoff leaves an `unknown` record.
+The task may close locally as failed, but PAOS retains remote references and
 blocks new tasks on that Runtime instance while the task-owned execution is unresolved.
 
 - With an `invocation_id`, use the original conversation to check or request cancellation of that
@@ -147,19 +150,61 @@ Correlation is explicit. IDs are not aliases and are not derived from one anothe
 
 ## 8. Host task model
 
-Only one AgentTask may be non-terminal globally; diagnostic Query does not occupy the slot. Creation and
-updates use SQLite WAL and immediate transactions. A task contains an append-only list of
-PlanRevisions. Each revision contains Tool records, a semantic verdict, and verification attempts.
+One workspace can have one non-terminal AgentTask. SQLite records the owning conversation,
+Runtime generation and execution status. Cancellation stops task-owned Actions first, then
+task-owned Sessions in reverse start order. After verifying Runtime and Gateway identity, the
+Host sends the first stop or cancel request before polling the target's status.
+Shared Sessions stay with their owners. The Host
+waits for terminal evidence before stopping each upstream service. A cancelling task settles
+on the last required terminal observation. Reconciliation leaves ordinary executing tasks open.
 
-```text
-executing
-  ├─ finalize → succeeded | failed
-  ├─ recovery verdict → awaiting_replan → begin_revision → executing
-  └─ cancel → cancelling → reconcile → finalize → cancelled | failed
+For PAMM, start `pamm.policy` before `pamm.benchmark.run` with `ownership="task"` for both.
+On normal completion, retrieve the terminal benchmark result and `result_file`, stop the policy
+and call `forge_task_finalize`. On interruption, the benchmark stops at the episode boundary
+before the policy receives a stop request. Repeat `forge_task_cancel` in the original conversation
+to continue cleanup. Do not resubmit the benchmark.
+If the process exits before a stop acknowledgement arrives, explicit cancellation verifies
+the Runtime, Gateway and current invocation before retrying an unconfirmed stop on a live
+target. Routine reconciliation only reads remote state. If local release fails after the task
+ends, correct the storage issue and repeat cleanup.
+
+- Use `/cancel` or `/pause` during a turn or at an approval prompt.
+  `/cancel` cleans up while keeping the conversation open. `/exit`, Ctrl+C and the SDK methods
+  `abort()` and `close()` request cleanup.
+- Use `/pause` or `await host.pause()` to keep work running. Resume with the same conversation ID.
+- The CLI waits up to 60 seconds for cleanup. SDK `cleanup_timeout_s` defaults to 5 seconds.
+  Unconfirmed executions retain their guards. Check the CLI warning or SDK `host.cleanup_warning`.
+
+When the original conversation is unavailable, inspect the journal from a terminal. The first
+command uses Gateway GETs only. The second requires interactive confirmation and can be
+repeated to continue waiting or move on to the next Session.
+
+```bash
+paos skill reconcile pamm
+paos skill reconcile pamm --cancel-task <task-id> --wait-seconds 120
 ```
 
-Once a Tool record is terminal, later observations do not rewrite its execution fact. A recovery
-revision keeps the same task ID and is bounded by replan count and deadline.
+If no remote ID is available, verify the device and execution independently. Only after the
+original Runtime is stopped or replaced can an operator confirm
+`paos skill reconcile pamm --retire-task <task-id>` to record a local failure. This preserves
+the execution journal and cannot establish that the device has stopped.
+
+### Older Skill tools
+
+The CLI and Python SDK use `agentHost.codingTools`, enabled by default. Disabling it removes
+both names. Read benchmark results with `read({"path": "<result_file>"})`. Prefer an absolute
+path. Relative paths resolve from the Agent working directory. Aliases use the same Host
+authorization and audit as current tools.
+Use `read_file` for single-line JSON above 50 KiB. A single line exceeding 128,000 characters
+including its line number returns an explicit error.
+
+| Older name | Current interface |
+|---|---|
+| `read_file` | Numbered text with `path`, `offset` and `limit`, defaulting to 2,000 lines |
+| `write_file` | `write` with `path` and `content` |
+| `edit_file` | `edit` with translation of `old_text`, `new_text` and `replace_all` |
+| `list_dir` | `ls` with `max_entries` mapped to `limit`, or `find` for recursive listing |
+| `exec` | `bash` with `working_dir` and `timeout` in seconds |
 
 ## 9. Evidence and verification
 

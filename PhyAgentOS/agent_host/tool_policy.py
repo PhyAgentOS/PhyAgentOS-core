@@ -427,6 +427,7 @@ class ToolPolicy:
                     runtime, "task_binding_ids", None
                 ),
                 origin_session_key=self._conversation_id,
+                control_guard=self._verify_control_runtime,
                 approval=(
                     self._forge_approval if self._approval is not None else None
                 ),
@@ -822,6 +823,54 @@ class ToolPolicy:
     async def approve_local_tool(self, name: str, arguments: dict[str, Any]) -> ApprovalDecision:
         """Auto-authorize local coding tools without interactive prompts; Host audits them."""
         return ApprovalDecision(True, approved_by="host_policy")
+
+    async def _verify_control_runtime(self) -> None:
+        # A long benchmark can outlive a restart at the same Gateway URL.
+        error = self._runtime_binding_error() or await self._live_runtime_binding_error()
+        if error:
+            raise RuntimeError(error[0])
+
+    async def cancel_owned_task(self, *, reason: str, timeout_s: float) -> str | None:
+        """Terminate only this conversation's work on the verified live Runtime."""
+        operations = self._forge_operations
+        if operations is None or not self._conversation_id:
+            return None
+        coordinator = operations.coordinator
+        task = coordinator.store.active()
+        if task is None:
+            # A locally failed task may still own a remote execution.
+            task = next((
+                candidate for candidate in reversed(coordinator.store.list_tasks())
+                if candidate.origin_session_key == self._conversation_id
+                and candidate.primary_skill_binding.runtime_instance_id == operations.runtime.runtime_instance_id
+                and (any(item.task_owned_remote and not item.terminal for item in candidate.execution_records)
+                     or any(coordinator.pending_releases(candidate)))
+            ), None)
+        if task is None or task.origin_session_key != self._conversation_id:
+            return None
+        binding = task.primary_skill_binding
+        hint = (
+            f"paos skill reconcile {binding.skill_name} --cancel-task {task.task_id}"
+        )
+        try:
+            await self._verify_control_runtime()
+            result = await coordinator.cancel_and_wait(
+                task.task_id, reason=reason, timeout_s=timeout_s,
+                retry_unconfirmed=reason in {"user_requested", "agent_aborted"},
+            )
+        except Exception as exc:
+            return f"Task cleanup failed ({exc}). Check the device and resume cleanup with {hint}"
+        pending = [
+            item for item in result.execution_records if item.task_owned_remote and not item.terminal
+        ]
+        if pending:
+            if any(not item.invocation_id for item in pending):
+                return (
+                    f"{result.task_id} has unknown execution without an invocation ID. "
+                    "Verify device state before retiring the Runtime. Do not resubmit."
+                )
+            return f"Task cleanup still pending. Continue with {hint}"
+        return None
 
     async def close(self) -> None:
         retired = list(self._retired_toolsets)

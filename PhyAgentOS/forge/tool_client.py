@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+from collections.abc import AsyncIterator
 from typing import Any
 from urllib.parse import quote
 
@@ -39,16 +41,34 @@ class ForgeToolAPIError(RuntimeError):
         error_code: str | None = None,
         retryable: bool | None = None,
         payload: dict[str, Any] | None = None,
+        before_dispatch: bool = False,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.error_code = error_code
         self.retryable = retryable
         self.payload = payload
+        self.before_dispatch = before_dispatch
 
 
 class ForgeToolAPITimeoutError(ForgeToolAPIError):
     """The HTTP exchange timed out; remote execution state is not implied."""
+
+
+class ForgeAdmissionInterrupted(asyncio.CancelledError):
+    """Preserve admission evidence when a caller interrupts an in-flight POST."""
+
+    def __init__(
+        self,
+        *,
+        response: dict[str, Any] | None = None,
+        error: Exception | None = None,
+        before_post: bool = False,
+    ) -> None:
+        super().__init__("Forge admission interrupted")
+        self.response = response
+        self.error = error
+        self.before_post = before_post
 
 
 class ForgeToolClient:
@@ -154,11 +174,9 @@ class ForgeToolClient:
         timeout_ms: int | None = None,
     ) -> dict[str, Any]:
         payload = _invoke_payload(arguments, caller_id=caller_id, timeout_ms=timeout_ms)
-        return await self._request(
-            "POST",
+        return await self._admit(
             f"/tools/{_path_component(tool_id, 'tool_id')}:invoke",
             payload=payload,
-            expected_statuses={202},
         )
 
     async def start_session(
@@ -169,16 +187,72 @@ class ForgeToolClient:
         caller_id: str | None = None,
     ) -> dict[str, Any]:
         """Start a Gateway Session; Sessions deliberately have no deadline."""
-        tool = await self.get_tool(tool_id)
+        try:
+            tool = await self.get_tool(tool_id)
+        except asyncio.CancelledError as exc:
+            raise ForgeAdmissionInterrupted(before_post=True) from exc
+        except ForgeToolAPIError as exc:
+            raise ForgeToolAPIError(
+                f"Session preflight failed: {exc}", status_code=exc.status_code, before_dispatch=True
+            ) from exc
         spec = tool.get("data")
         if not isinstance(spec, dict) or spec.get("semantics") != "session":
-            raise ForgeToolAPIError(f"Forge Tool {tool_id!r} is not a Session", payload=tool)
-        return await self._request(
-            "POST",
+            raise ForgeToolAPIError(f"Forge Tool {tool_id!r} is not a Session", before_dispatch=True)
+        return await self._admit(
             f"/tools/{_path_component(tool_id, 'tool_id')}:invoke",
             payload=_invoke_payload(arguments, caller_id=caller_id, timeout_ms=None),
-            expected_statuses={202},
         )
+
+    async def _admit(self, path: str, *, payload: dict[str, Any]) -> dict[str, Any]:
+        # Delay handing the body to HTTPX until a connection is available.
+        # A queued child can run before its cancelled parent resumes.
+        owner = asyncio.current_task()
+        sent = False
+        try:
+            encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise ForgeToolAPIError(
+                f"Cannot encode Forge invocation: {exc}", before_dispatch=True
+            ) from exc
+
+        async def body() -> AsyncIterator[bytes]:
+            nonlocal sent
+            if owner and owner.cancelling():
+                raise ForgeAdmissionInterrupted(before_post=True)
+            sent = True
+            yield encoded
+
+        async def dispatch() -> dict[str, Any]:
+            if owner and owner.cancelling():
+                raise ForgeAdmissionInterrupted(before_post=True)
+            return await self._request(
+                "POST", path, expected_statuses={202}, content=body(),
+                headers={"Content-Type": "application/json", "Content-Length": str(len(encoded))},
+            )
+
+        request = asyncio.create_task(dispatch())
+        try:
+            return await asyncio.shield(request)
+        except ForgeToolAPIError as exc:
+            # Transport failures are conclusive only before HTTPX takes the body.
+            # Preserve HTTP rejection details and all ambiguous post-send errors.
+            if sent or not isinstance(exc.__cause__, httpx.TransportError):
+                raise
+            raise type(exc)(
+                f"Forge {path} was not dispatched ({type(exc.__cause__).__name__})",
+                before_dispatch=True,
+            ) from exc
+        except asyncio.CancelledError as interrupted:
+            if not sent:
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+                raise ForgeAdmissionInterrupted(before_post=True) from interrupted
+            # Only an issued start needs grace to recover its invocation ID.
+            try:
+                response = await asyncio.wait_for(request, timeout=2.0)
+            except Exception as error:
+                raise ForgeAdmissionInterrupted(error=error) from interrupted
+            raise ForgeAdmissionInterrupted(response=response) from interrupted
 
     async def invocation_status(self, invocation_id: str) -> dict[str, Any]:
         return await self._request(
@@ -220,9 +294,13 @@ class ForgeToolClient:
         *,
         payload: dict[str, Any] | None = None,
         expected_statuses: set[int],
+        content: AsyncIterator[bytes] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         try:
-            response = await self._client.request(method, path, json=payload)
+            response = await self._client.request(
+                method, path, json=payload, content=content, headers=headers
+            )
         except httpx.TimeoutException as exc:
             raise ForgeToolAPITimeoutError(
                 f"Forge Gateway Tool API {method} {path} timed out; remote state is unknown"

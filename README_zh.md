@@ -138,7 +138,9 @@ paos agent --model-input text,image --thinking-level medium
 paos agent --no-coding-tools  # 不想用时关闭本地编码工具
 ```
 
-对话里支持两个指令，`/compact [instructions]` 用于手动压缩上下文，`/exit`（或 `/quit`）用于退出。
+用 `/compact [instructions]` 手动压缩上下文，用 `/cancel` 取消当前会话的任务。
+`/exit`、`/quit` 和 Ctrl+C 会请求清理。需要保留任务时用 `/pause` 离开，再用
+`paos agent -c <conversation-id>` 恢复。评测中断后可参考[任务清理与恢复](docs/forge/README_zh.md#8-宿主任务模型)。
 
 其他常用参数还有 `--context-window`、`--reserve-tokens`、`--keep-recent-tokens`、`--reasoning/--no-reasoning` 和 `--system-prompt`。不接真实模型做本地测试时，可以加上 `--provider fake --fake-response "..."`。
 

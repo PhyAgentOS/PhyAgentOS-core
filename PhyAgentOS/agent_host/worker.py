@@ -180,7 +180,11 @@ class SubprocessCoreTransport:
                 self._process.terminate()
                 await asyncio.wait_for(self._process.wait(), timeout=2.0)
             except asyncio.TimeoutError:
-                self._process.kill()
+                # Node may have exited while the event loop drained its pipes.
+                try:
+                    self._process.kill()
+                except ProcessLookupError:
+                    return
                 await self._process.wait()
             except ProcessLookupError:
                 pass

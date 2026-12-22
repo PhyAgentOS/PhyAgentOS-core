@@ -43,7 +43,7 @@ test("openai-compatible runtime resolves env keys and sends PAOS identity", asyn
 		assert.equal(message.stopReason, "stop");
 		assert.equal(capturedUrl, "http://model.test/v1/chat/completions");
 		assert.equal(capturedHeaders?.get("authorization"), "Bearer test-secret");
-		assert.equal(capturedHeaders?.get("user-agent"), "paos-agent/1.2.0.post3");
+		assert.equal(capturedHeaders?.get("user-agent"), "paos-agent/1.2.0.post4");
 		assert.equal(capturedHeaders?.get("http-referer"), null);
 		assert.deepEqual(PAOS_AGENT_IDENTITY.attribution, null);
 	} finally {

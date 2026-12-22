@@ -1919,3 +1919,499 @@ async def test_unknown_observation_reports_uncertainty_and_allows_cancel(
     await env.ops.coordinator.cancel_action(task_id, invocation_id)
     assert _posts(env.gateway)[-1][1] == f"/invocations/{invocation_id}/cancel"
     assert invocation_id in env.invocations
+
+
+async def _start_session(env: Env, task_id: str, ownership: str = "task") -> str:
+    started = await _call(env, "forge_tool_start_session", {
+        "task_id": task_id, "tool_id": "demo.session", "arguments": {}, "ownership": ownership,
+    })
+    assert not started.is_error, started.content
+    return started.details["invocation_id"]
+
+
+async def test_ordered_benchmark_cleanup_survives_restart(action_env: Env) -> None:
+    env = action_env
+    task_id = await _create_task(env)
+    policy = await _start_session(env, task_id)
+    benchmark = await _start_session(env, task_id)
+    start = len(env.gateway.requests)
+    coord = env.ops.coordinator
+    assert (await coord.cancel_task(task_id)).status == AgentTaskStatus.CANCELLING
+    assert [p for _, p, _ in _posts(env.gateway, start)] == [f"/invocations/{benchmark}/stop"]
+    # An accepted stop completes only at the episode boundary.
+    env.gateway.invocations[benchmark]["phase"] = "stopping"
+    await coord.cancel_and_wait(task_id, timeout_s=0.05)
+    assert len(_posts(env.gateway, start)) == 1 and env.bindings
+    env.gateway.invocations[benchmark]["phase"] = "stopped"
+    resumed = Env(coord.workspace, env.gateway)
+    try:
+        await resumed.ops.reconcile()
+        assert len(_posts(env.gateway, start)) == 1  # recovery is GET-only
+        await resumed.ops.coordinator.cancel_task(task_id)
+        assert [p for _, p, _ in _posts(env.gateway, start)] == [
+            f"/invocations/{benchmark}/stop", f"/invocations/{policy}/stop",
+        ]
+        env.gateway.invocations[policy]["phase"] = "stopped"
+        report = await env.ops.reconcile()
+        assert not report.unresolved
+        assert coord.get_task(task_id).status == AgentTaskStatus.CANCELLED
+        assert not env.sessions and not env.bindings
+        await _create_task(env)
+    finally:
+        await resumed.close()
+
+
+async def test_cleanup_drives_sessions_without_repeating_controls(action_env: Env) -> None:
+    env = action_env
+    tid = await _create_task(env)
+    a = await _start_session(env, tid)
+    b = await _start_session(env, tid)
+    shared = await _start_session(env, tid, "shared")
+    start = len(env.gateway.requests)
+
+    async def complete() -> None:
+        for iid in (b, a):
+            while not any(p == f"/invocations/{iid}/stop" for _, p, _ in _posts(env.gateway)):
+                await asyncio.sleep(0.005)
+            env.gateway.invocations[iid]["phase"] = "stopped"
+
+    task, _ = await asyncio.wait_for(asyncio.gather(
+        env.ops.coordinator.cancel_and_wait(tid, timeout_s=2), complete()
+    ), timeout=3)
+    assert task.status == AgentTaskStatus.CANCELLED
+    assert env.sessions == {shared}
+    assert [p for _, p, _ in _posts(env.gateway, start)] == [
+        f"/invocations/{b}/stop", f"/invocations/{a}/stop",
+    ]
+
+
+async def test_cancelled_action_settles_only_on_terminal_observation(action_env: Env) -> None:
+    env = action_env
+    tid = await _create_task(env)
+    iid = (await _start_demo_action(env, tid)).details["invocation_id"]
+    coord = env.ops.coordinator
+    await coord.cancel_task(tid)
+    assert env.bindings
+    env.gateway.invocations[iid]["phase"] = "cancelled"
+    await coord.read_action(tid, iid)
+    assert coord.get_task(tid).status == AgentTaskStatus.CANCELLED
+    assert not env.bindings and not env.invocations
+
+
+async def test_unidentified_consumer_protects_policy(action_env: Env) -> None:
+    env = action_env
+    tid = await _create_task(env)
+    await _start_session(env, tid)
+    env.gateway.action_behavior = "timeout"
+    await _start_demo_action(env, tid)
+    start = len(env.gateway.requests)
+    task = await env.ops.coordinator.cancel_and_wait(tid, timeout_s=0.05)
+    assert task.status == AgentTaskStatus.CANCELLING
+    assert not _posts(env.gateway, start) and env.bindings
+    assert (await _call(env, "forge_task_create", {"task_description": "retry"})).is_error
+
+
+@pytest.mark.parametrize("kind", ["action", "session"])
+async def test_interrupted_post_keeps_late_invocation_for_cleanup(
+    tmp_path: Path, kind: str
+) -> None:
+    gateway = MockGateway()
+    posted = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_reply(request: httpx.Request) -> httpx.Response:
+        response = gateway.handler(request)
+        if request.url.path.endswith(":invoke"):
+            posted.set()
+            await release.wait()
+        return response
+
+    client = ForgeToolClient("http://gateway.test", transport=httpx.MockTransport(slow_reply))
+    env = Env(tmp_path, gateway, client=client)
+    try:
+        tid = await _create_task(env)
+        coro = _start_session(env, tid) if kind == "session" else _start_demo_action(env, tid)
+        operation = asyncio.create_task(coro)
+        await asyncio.wait_for(posted.wait(), timeout=1)
+        operation.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await operation
+        record = env.ops.coordinator.get_task(tid).execution_records[0]
+        assert record.invocation_id in gateway.invocations
+        assert record.status == "accepted"
+        await env.ops.coordinator.cancel_task(tid)
+        verb = "stop" if kind == "session" else "cancel"
+        assert len(_posts(gateway)) == 2
+        assert _posts(gateway)[-1][1] == f"/invocations/{record.invocation_id}/{verb}"
+    finally:
+        await env.close()
+
+
+def test_terminal_operator_can_clean_up_another_conversation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    from PhyAgentOS.cli.app import app
+    from PhyAgentOS.cli.commands import agent_setup
+    from PhyAgentOS.config.paths import get_data_subdir
+    from PhyAgentOS.skill_runtime import integration
+    from PhyAgentOS.skill_runtime.catalog import SkillCatalog
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    gateway = MockGateway()
+    env = Env(get_data_subdir("agent"), gateway)
+    tid = asyncio.run(_create_task(env))
+    iid = asyncio.run(_start_session(env, tid))
+    task = env.ops.coordinator.get_task(tid)
+    rt = env.runtime
+    states = RuntimeStateStore()
+    state = RuntimeState(
+        skill_name=rt.skill_name, profile=rt.profile, status="running",
+        flow_name="test", gateway_url=rt.gateway_url, runtime_instance_id=rt.runtime_instance_id,
+        gateway_identity=rt.gateway_identity,
+        active_sessions=(iid,), active_task_bindings=(task.binding_id,),
+    )
+    states.save(state)
+    manifest = SimpleNamespace(name=rt.skill_name, version=rt.skill_version, gateway_url=rt.gateway_url)
+    monkeypatch.setattr(SkillCatalog, "get", lambda self, name: manifest)
+    monkeypatch.setattr(integration, "ForgeToolClient", lambda _: gateway.client())
+    cli = CliRunner()
+    command = ["skill", "reconcile", rt.skill_name, "--cancel-task", tid, "--wait-seconds", "0.1"]
+    before = len(gateway.requests)
+    assert cli.invoke(app, command, input="y\n").exit_code != 0
+    monkeypatch.setattr(agent_setup, "can_prompt", lambda: True)
+    assert cli.invoke(app, command, input="n\n").exit_code != 0
+    assert not _posts(gateway, before)
+    assert not env.ops.coordinator.get_task(tid).cancellation_requested
+    result = cli.invoke(app, command, input="y\n")
+    assert result.exit_code != 0 and "unresolved" in result.output, result.output
+    assert [p for _, p, _ in _posts(gateway, before)] == [f"/invocations/{iid}/stop"]
+    gateway.invocations[iid]["phase"] = "stopped"
+    result = cli.invoke(app, command, input="y\n")
+    assert result.exit_code == 0, result.output
+    assert len(_posts(gateway, before)) == 1
+    updated = states.load(rt.skill_name)
+    assert not updated.active_task_bindings and not updated.active_sessions
+    assert env.ops.coordinator.get_task(tid).status == AgentTaskStatus.CANCELLED
+    asyncio.run(env.close())
+
+
+def test_terminal_retirement_requires_stopped_or_replaced_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    from PhyAgentOS.cli.app import app
+    from PhyAgentOS.cli.commands import agent_setup
+    from PhyAgentOS.config.paths import get_data_subdir
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(agent_setup, "can_prompt", lambda: True)
+    env = Env(get_data_subdir("agent"), MockGateway())
+    tid = asyncio.run(_create_task(env))
+    iid = asyncio.run(_start_session(env, tid))
+    rt = env.runtime
+    states = RuntimeStateStore()
+    state = RuntimeState(
+        skill_name=rt.skill_name, profile=rt.profile, status="running",
+        flow_name="test", gateway_url=rt.gateway_url, runtime_instance_id=rt.runtime_instance_id,
+        gateway_identity=rt.gateway_identity,
+    )
+    states.save(state)
+    command = ["skill", "reconcile", rt.skill_name, "--retire-task", tid]
+    cli = CliRunner()
+    assert cli.invoke(app, command, input="y\n").exit_code != 0
+    assert env.ops.coordinator.store.active().task_id == tid
+    states.save(state.with_status("stopped"))
+    result = cli.invoke(app, command, input="y\n")
+    assert result.exit_code == 0, result.output
+    task = env.ops.coordinator.store.get(tid)
+    assert task.status == AgentTaskStatus.FAILED
+    assert task.execution_records[0].invocation_id == iid and not task.execution_records[0].terminal
+    assert len(_posts(env.gateway)) == 1
+    asyncio.run(env.close())
+
+
+async def test_stop_order_and_runtime_replacement_during_cleanup(action_env: Env) -> None:
+    env = action_env
+    tid = await _create_task(env)
+    policy = await _start_session(env, tid)
+    benchmark = await _start_session(env, tid)
+    start = len(env.gateway.requests)
+    coord = env.ops.coordinator
+    with pytest.raises(AgentTaskError, match="dependent"):
+        await coord.stop_session(tid, policy)
+
+    async def guard() -> None:
+        if _posts(env.gateway, start):
+            raise AgentTaskError("replacement Runtime")
+
+    coord.control_guard = guard
+    await coord.cancel_task(tid)
+    env.gateway.invocations[benchmark]["phase"] = "stopped"
+    with pytest.raises(AgentTaskError, match="replacement Runtime"):
+        await coord.cancel_and_wait(tid, timeout_s=1)
+    assert [p for _, p, _ in _posts(env.gateway, start)] == [f"/invocations/{benchmark}/stop"]
+    assert env.bindings
+
+
+async def test_session_preflight_timeout_cannot_orphan_a_task(
+    action_env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PhyAgentOS.forge.tool_client import ForgeToolAPITimeoutError
+
+    env = action_env
+    tid = await _create_task(env)
+    original = env.client.get_tool
+
+    async def get_tool(tool_id: str) -> dict[str, Any]:
+        if env.ops.coordinator.get_task(tid).execution_records:
+            raise ForgeToolAPITimeoutError("GET spec timeout")
+        return await original(tool_id)
+
+    monkeypatch.setattr(env.client, "get_tool", get_tool)
+    result = await _call(env, "forge_tool_start_session", {
+        "task_id": tid, "tool_id": "demo.session", "arguments": {}, "ownership": "task",
+    })
+    assert result.is_error and not _posts(env.gateway)
+    record = env.ops.coordinator.get_task(tid).execution_records[0]
+    assert record.status == "failed" and record.rejected_before_dispatch
+    assert (await env.ops.coordinator.cancel_task(tid)).status == AgentTaskStatus.CANCELLED
+    assert not env.bindings
+
+
+@pytest.mark.parametrize("kind", ["action", "session"])
+async def test_cancel_before_admission_never_dispatches(action_env: Env, kind: str) -> None:
+    env = action_env
+    tid = await _create_task(env)
+    start = _start_session(env, tid) if kind == "session" else _start_demo_action(env, tid)
+    operation = asyncio.create_task(start)
+    await asyncio.sleep(0)  # Preflight finished, admission is queued.
+    assert not _posts(env.gateway)
+    operation.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await operation
+    assert not _posts(env.gateway)
+    task = await env.ops.coordinator.cancel_and_wait(tid)
+    assert task.execution_records[0].rejected_before_dispatch
+    assert task.status == AgentTaskStatus.CANCELLED and not env.bindings
+
+
+@pytest.mark.parametrize("kind", ["action", "session"])
+@pytest.mark.parametrize("failure", [httpx.PoolTimeout, httpx.ConnectTimeout, httpx.ConnectError])
+async def test_unsent_start_releases_task_on_cancel(
+    tmp_path: Path, kind: str, failure: type[httpx.TransportError],
+) -> None:
+    gateway = MockGateway()
+    attempts = []
+
+    class NoConnection(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                attempts.append(request.url.path)
+                # Fail before HTTPX consumes any request body.
+                raise failure("no connection", request=request)
+            return gateway.handler(request)
+
+    client = ForgeToolClient("http://gateway.test", transport=NoConnection())
+    env = Env(tmp_path, gateway, client=client)
+    try:
+        tid = await _create_task(env)
+        result = await _call(env, f"forge_tool_start_{kind}", {
+            "task_id": tid, "tool_id": f"demo.{kind}", "arguments": {},
+            **({"ownership": "task"} if kind == "session" else {}),
+        })
+        assert result.is_error
+        assert result.details["remote_state"] == "failed"
+        assert result.details["rejected_before_dispatch"]
+        assert "unknown" not in result.content[0]["text"]
+        task = await env.ops.coordinator.cancel_and_wait(tid, timeout_s=0.1)
+        assert task.execution_records[0].rejected_before_dispatch
+        assert task.status == AgentTaskStatus.CANCELLED
+        assert not env.bindings and not env.sessions and not env.invocations
+        assert attempts == [f"/tools/demo.{kind}:invoke"]
+        assert not _posts(gateway)
+        await _create_task(env)
+    finally:
+        await env.close()
+
+
+async def test_cancel_while_waiting_for_connection_never_sends_body(tmp_path: Path) -> None:
+    gateway = MockGateway()
+    waiting = asyncio.Event()
+
+    class QueuedTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                waiting.set()
+                await asyncio.sleep(0.05)
+                await request.aread()
+            return gateway.handler(request)
+
+    client = ForgeToolClient("http://gateway.test", transport=QueuedTransport())
+    env = Env(tmp_path, gateway, client=client)
+    try:
+        tid = await _create_task(env)
+        operation = asyncio.create_task(_start_demo_action(env, tid))
+        await asyncio.wait_for(waiting.wait(), 1)
+        operation.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await operation
+        assert not _posts(gateway)
+        assert env.ops.coordinator.get_task(tid).execution_records[0].rejected_before_dispatch
+    finally:
+        await env.close()
+
+
+@pytest.mark.parametrize("kind", ["action", "session"])
+async def test_control_crash_allows_verified_explicit_retry(
+    action_env: Env, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    class Crash(BaseException):
+        pass
+
+    async def crash(_: str) -> None:
+        raise Crash()
+
+    env = action_env
+    tid = await _create_task(env)
+    iid = (await _start_session(env, tid) if kind == "session"
+           else (await _start_demo_action(env, tid)).details["invocation_id"])
+    coord = env.ops.coordinator
+    start = len(env.gateway.requests)
+    method = "stop_session" if kind == "session" else "cancel_invocation"
+    monkeypatch.setattr(env.client, method, crash)
+    with pytest.raises(Crash):
+        await coord.cancel_task(tid)
+    resumed = Env(coord.workspace, env.gateway)
+    try:
+        await resumed.ops.reconcile()
+        recovery = resumed.ops.coordinator
+        await recovery.cancel_and_wait(tid, timeout_s=0.05, retry_unconfirmed=False)
+        env.gateway.invocations[iid]["phase"] = "stopping"
+        await recovery.cancel_and_wait(tid, timeout_s=0.05)
+        assert not _posts(env.gateway, start)
+        env.gateway.invocations[iid]["phase"] = "running"
+        task = await recovery.cancel_and_wait(tid, timeout_s=0.05)
+        assert task.execution_records[0].control_confirmed
+        await coord.cancel_and_wait(tid, timeout_s=0.05)
+        assert len(_posts(env.gateway, start)) == 1
+    finally:
+        await resumed.close()
+
+
+async def test_concurrent_control_cannot_replay_unconfirmed_stop(
+    action_env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = action_env
+    tid = await _create_task(env)
+    await _start_session(env, tid)
+    coord = env.ops.coordinator
+    other = Env(coord.workspace, env.gateway)
+    started, release = asyncio.Event(), asyncio.Event()
+    original = env.client.stop_session
+
+    async def delayed(iid: str) -> dict[str, Any]:
+        started.set()
+        await release.wait()
+        return await original(iid)
+
+    monkeypatch.setattr(env.client, "stop_session", delayed)
+    before = len(env.gateway.requests)
+    first = asyncio.create_task(coord.cancel_task(tid))
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        await other.ops.coordinator.cancel_and_wait(tid, timeout_s=0.05)
+        assert not _posts(env.gateway, before)
+    finally:
+        release.set()
+        await first
+        await other.close()
+    assert len(_posts(env.gateway, before)) == 1
+
+
+@pytest.mark.parametrize("kind", ["action", "session"])
+async def test_first_control_precedes_slow_target_status(
+    action_env: Env, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    env = action_env
+    tid = await _create_task(env)
+    if kind == "action":
+        iid = (await _start_demo_action(env, tid)).details["invocation_id"]
+        verb, terminal = "cancel", "cancelled"
+    else:
+        iid = await _start_session(env, tid)
+        verb, terminal = "stop", "stopped"
+    before = len(env.gateway.requests)
+    original = env.client.invocation_status
+    seen = []
+
+    async def slow(target: str) -> dict[str, Any]:
+        seen.append((target, len(_posts(env.gateway, before))))
+        await asyncio.sleep(1)
+        return await original(target)
+
+    monkeypatch.setattr(env.client, "invocation_status", slow)
+    coord = env.ops.coordinator
+    task = await coord.cancel_and_wait(tid, timeout_s=0.1)
+    assert seen == [(iid, 1)]
+    assert task.status == AgentTaskStatus.CANCELLING and env.bindings
+    assert task.execution_records[0].control_confirmed
+    monkeypatch.setattr(env.client, "invocation_status", original)
+    env.gateway.invocations[iid]["phase"] = terminal
+    task = await coord.cancel_and_wait(tid, timeout_s=0.1)
+    assert task.status == AgentTaskStatus.CANCELLED and not env.bindings
+    assert [p for _, p, _ in _posts(env.gateway, before)] == [f"/invocations/{iid}/{verb}"]
+
+
+async def test_slow_policy_does_not_starve_benchmark_stop(
+    action_env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = action_env
+    tid = await _create_task(env)
+    policy = await _start_session(env, tid)
+    benchmark = await _start_session(env, tid)
+    original = env.client.invocation_status
+    reads = []
+
+    async def slow(iid: str) -> dict[str, Any]:
+        reads.append(iid)
+        if iid == policy:
+            await asyncio.sleep(2)
+        return await original(iid)
+
+    monkeypatch.setattr(env.client, "invocation_status", slow)
+    before = len(env.gateway.requests)
+    await env.ops.coordinator.cancel_and_wait(tid, timeout_s=0.1)
+    assert reads == [benchmark]
+    assert [p for _, p, _ in _posts(env.gateway, before)] == [f"/invocations/{benchmark}/stop"]
+
+
+@pytest.mark.parametrize("with_session", [False, True])
+async def test_runtime_release_failure_is_visible_and_recoverable(
+    action_env: Env, with_session: bool
+) -> None:
+    from PhyAgentOS.agent_host.tool_policy import ToolPolicy
+
+    class Sticky(set):
+        def discard(self, value: str) -> None:
+            raise OSError("disk full")
+
+    env = action_env
+    tid = await _create_task(env)
+    if with_session:
+        iid = await _start_session(env, tid)
+        env.gateway.invocations[iid]["phase"] = "stopped"
+    coord = env.ops.coordinator
+    coord.runtime_task_binding_ids = Sticky(env.bindings)
+    policy = ToolPolicy(None, conversation_id="conversation_test")
+    policy._forge_operations = env.ops
+    warning = await policy.cancel_owned_task(reason="user_requested", timeout_s=1)
+    assert warning and "disk full" in warning and "--cancel-task" in warning
+    report = await coord.reconcile_task(tid)
+    assert report.unresolved and not report.released_bindings
+    coord.runtime_task_binding_ids = env.bindings
+    assert not await policy.cancel_owned_task(reason="user_requested", timeout_s=1)
+    assert not env.bindings

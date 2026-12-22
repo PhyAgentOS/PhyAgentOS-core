@@ -15,6 +15,7 @@ from typing import Any
 from PhyAgentOS.forge.agent_task import (
     REMOTE_TERMINAL_STATUSES,
     AgentTaskError,
+    AgentTaskStatus,
     AgentTaskStore,
     utc_now,
 )
@@ -274,9 +275,8 @@ async def _reconcile(
                 if not saved:
                     continue
                 if status in REMOTE_TERMINAL_STATUSES:
-                    if tracker is not None:
-                        _discard_reference(tracker, invocation_id, report, "invocation")
-                    report_list.append(invocation_id)
+                    if tracker is None or _discard_reference(tracker, invocation_id, report, "invocation"):
+                        report_list.append(invocation_id)
                 else:
                     report.unresolved.append(
                         f"{invocation_id}: remote state is {status}"
@@ -302,13 +302,21 @@ async def _reconcile(
             for item in current.execution_records
             if item.semantics in {"action", "session"}
         ]
+        if (
+            current.status == AgentTaskStatus.CANCELLING
+            and current.cancellation_requested
+            and all(item.terminal or not item.task_owned_remote for item in remote_records)
+        ):
+            # Older journals may already have the final observation but no verdict.
+            current = tasks.update(
+                task.task_id, lambda _: None, event_type="task_cancellation_reconciled"
+            )
         if current.terminal:
             if all(item.status in REMOTE_TERMINAL_STATUSES for item in remote_records):
-                if task_binding_ids is not None:
-                    _discard_reference(
-                        task_binding_ids, binding.binding_id, report, "task binding"
-                    )
-                report.released_bindings.append(binding.binding_id)
+                if task_binding_ids is None or _discard_reference(
+                    task_binding_ids, binding.binding_id, report, "task binding"
+                ):
+                    report.released_bindings.append(binding.binding_id)
             else:
                 report.unresolved.append(
                     f"{task.task_id}: task is terminal but execution state is not terminal"
@@ -385,11 +393,15 @@ def _discard_reference(
     reference: str,
     report: ReconciliationReport,
     label: str,
-) -> None:
+) -> bool:
     try:
         tracker.discard(reference)
+        if reference in tracker:
+            raise RuntimeError("reference still present")
+        return True
     except Exception as exc:  # noqa: BLE001 - report, do not abort recovery
         report.unresolved.append(f"{reference}: {label} release failed: {exc}")
+        return False
 
 
 def _binding_matches(

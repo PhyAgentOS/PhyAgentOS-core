@@ -13,7 +13,7 @@ import inspect
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Literal, MutableSet, Sequence
+from typing import Any, Awaitable, Callable, Literal, MutableSet, Sequence
 
 from PhyAgentOS.forge.agent_task import (
     AgentTaskCoordinator,
@@ -183,7 +183,10 @@ class ForgeAgentOperations:
             "not completion or proof that motion stopped. Action start performs a "
             "bounded asynchronous observation after admission and returns terminal "
             "evidence directly when it becomes available; otherwise it returns "
-            f"pending evidence with the invocation_id. {approval}"
+            "pending evidence with the invocation_id. Start task-owned services before their "
+            "consumers. For benchmarks, wait for the benchmark Session to finish, read its "
+            "terminal result and result_file, then stop its task-owned policy Session and "
+            f"finalize the task. Stop requests may take effect at episode boundaries. {approval}"
         )
 
     def get(self, model_name: str) -> ForgeOperationTool | None:
@@ -827,12 +830,13 @@ class ForgeAgentOperations:
         task_id = _required_str(arguments, "task_id")
         self._owned_task(task_id)
         reason = _optional_str(arguments, "reason") or "agent_requested"
-        task = await self.coordinator.cancel_task(task_id, reason=reason)
+        task = await self.coordinator.cancel_and_wait(task_id, reason=reason)
         return _result(
             (
                 f"Cancellation was requested for AgentTask {task_id}; current status is "
                 f"{task.status.value}. Requesting cancellation is not proof that every "
-                "task-owned Action stopped. Poll their status. No semantic user-goal "
+                "task-owned operation stopped. If still cancelling, call forge_task_cancel "
+                "again to continue ordered cleanup. No semantic user-goal "
                 "verification is performed."
                 f"\n{_json(_task_payload(task))}"
             ),
@@ -858,6 +862,7 @@ def build_forge_agent_operations(
     runtime_invocation_ids: MutableSet[str] | None = None,
     runtime_session_ids: MutableSet[str] | None = None,
     runtime_task_binding_ids: MutableSet[str] | None = None,
+    control_guard: Callable[[], Awaitable[None]] | None = None,
     origin_session_key: str | None = None,
     allow_unowned_tasks: bool = False,
     approval: ApprovalHandler | None = None,
@@ -903,6 +908,7 @@ def build_forge_agent_operations(
         runtime_invocation_ids=runtime_invocation_ids,
         runtime_session_ids=runtime_session_ids,
         runtime_task_binding_ids=runtime_task_binding_ids,
+        control_guard=control_guard,
     )
     return ForgeAgentOperations(
         coordinator,
@@ -1054,7 +1060,8 @@ def _build_tools(
         ForgeOperationTool(
             name="forge_task_cancel",
             description=(
-                "Request cancellation for every non-terminal task-owned Action/Session. "
+                "Cancel task-owned Actions, then stop task-owned Sessions in reverse "
+                "start order. Repeat while cancelling to continue after a terminal observation. "
                 "Acceptance is not proof that motion stopped."
             ),
             parameters=_task_schema(reason=True),
@@ -1272,7 +1279,10 @@ def _error_result(
             error_code=error.error_code,
             retryable=error.retryable,
         )
-        if isinstance(error, ForgeToolAPITimeoutError):
+        if error.before_dispatch:
+            details.update(rejected_before_dispatch=True, remote_state="failed", stopped=False)
+            message = f"Forge {tool.operation} failed before dispatch. {error}"
+        elif isinstance(error, ForgeToolAPITimeoutError):
             details.update(remote_state="unknown", stopped=False)
             message = (
                 f"Forge {tool.operation} timed out. Remote state is unknown; the "

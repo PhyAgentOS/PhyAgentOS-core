@@ -46,6 +46,7 @@ from PhyAgentOS.agent_host.worker import (
     WorkerError,
     default_worker_command,
 )
+from PhyAgentOS.config.loader import load_config
 from PhyAgentOS.forge.agent_tools import ForgeQueryTool
 
 
@@ -134,20 +135,30 @@ class AgentHost:
         approval: ToolApproval | None = None,
         catalog: Any | None = None,
         task_workspace: str | None = None,
-        coding_tools: bool = False,
+        coding_tools: bool | None = None,
+        cleanup_timeout_s: float = 5.0,
         action_observation_timeout_s: float | None = None,
         action_observation_poll_interval_s: float | None = None,
     ) -> None:
         self.conversation = conversation
         self.store = store
         self.model = model
-        self.coding_tools = coding_tools
+        self.coding_tools = (
+            load_config().agent_host.coding_tools if coding_tools is None else coding_tools
+        )
+        self.cleanup_timeout_s = cleanup_timeout_s
+        self.cleanup_warning: str | None = None
+        self._paused = False
+        self._interrupting = False
+        self._cleanup_lock = asyncio.Lock()
+        self._cleanup_attempted = False
         self._agent_working_dir = str(task_workspace or Path(store.root).parent)
         self._agent_config_dir = str(Path(self._agent_working_dir) / ".paos-agent")
         # Reserve the single Core event reader before refresh/open can yield.
         # Steering and abort only write to the active run and do not take this lock.
         self._core_lock = asyncio.Lock()
         self._active_run_id: str | None = None
+        self._starting_run = False
         self._active_tool_task: asyncio.Task[None] | None = None
         if tool_policy is None:
             if skill_toolset is None and skill_tools is not None:
@@ -194,7 +205,8 @@ class AgentHost:
         approval: ToolApproval | None = None,
         catalog: Any | None = None,
         task_workspace: str | None = None,
-        coding_tools: bool = False,
+        coding_tools: bool | None = None,
+        cleanup_timeout_s: float = 5.0,
         action_observation_timeout_s: float | None = None,
         action_observation_poll_interval_s: float | None = None,
     ) -> AgentHost:
@@ -238,6 +250,7 @@ class AgentHost:
             catalog=catalog,
             task_workspace=task_workspace,
             coding_tools=coding_tools,
+            cleanup_timeout_s=cleanup_timeout_s,
             action_observation_timeout_s=action_observation_timeout_s,
             action_observation_poll_interval_s=action_observation_poll_interval_s,
         )
@@ -303,31 +316,45 @@ class AgentHost:
         prompt = payload["type"] == "prompt"
         async with self._core_lock:
             try:
+                self._starting_run = True
                 await self._refresh_tools(allow_rebind=False)
                 await self._ensure_core()
                 await self._send_refresh()
+                if self._interrupting:
+                    return RunResult(run_id, "aborted", "")
                 if prompt:
+                    self._paused = False
+                    self._cleanup_attempted = False
+                    self.cleanup_warning = None
                     self.conversation.append(payload["message"])
                     self.store.save(self.conversation)
                 transport = self._require_transport()
                 self._active_run_id = run_id
+                self._starting_run = False
                 await transport.send(payload)
-                return await self._receive_run(
+                result = await self._receive_run(
                     transport,
                     run_id,
                     on_text=on_text,
                     allow_tool_calls=prompt,
                     return_text=prompt,
                 )
+                if prompt and not result.ok and not self._paused and not self._interrupting:
+                    await self.cancel_owned_task(reason="run_" + result.status)
+                return result
             except (AgentHostError, WorkerError, ProtocolError) as error:
                 await self._drop_core()
                 return RunResult(run_id, "failed", "", str(error))
             except asyncio.CancelledError:
                 # An abandoned reader must not leave events for the next run.
                 await self._drop_core()
+                if prompt and not self._paused and not self._interrupting:
+                    await self.cancel_owned_task(reason="run_interrupted")
                 raise
             finally:
                 self._active_run_id = None
+                self._starting_run = False
+                self._interrupting = False
 
     async def _receive_run(
         self,
@@ -379,6 +406,8 @@ class AgentHost:
                         last_assistant_text = incoming["text"]
                     continue
 
+                if self._interrupting and message_type in {"tool_call", "local_tool_call"}:
+                    continue
                 if message_type == "tool_call":
                     if not allow_tool_calls:
                         raise ProtocolError(
@@ -470,13 +499,41 @@ class AgentHost:
             await self._drop_core()
             return False
 
+    async def pause(self) -> bool:
+        """Interrupt only the model. Keep this conversation's Forge task resumable."""
+        self._paused = True
+        interrupted = await self._interrupt_run()
+        await self._wait_for_interrupted_tool()
+        return interrupted
+
     async def abort(self) -> bool:
-        """Abort the active model run without cancelling Forge tasks."""
+        """Interrupt the model and request ordered cleanup of this conversation's task."""
+        self._paused = False
+        interrupted = await self._interrupt_run()
+        await self.cancel_owned_task(reason="agent_aborted")
+        return interrupted
+
+    async def cancel_owned_task(self, *, reason: str = "user_requested") -> str | None:
+        """Return a recovery hint when termination could not be verified."""
+        async with self._cleanup_lock:
+            await self._wait_for_interrupted_tool()
+            try:
+                self.cleanup_warning = await self.tool_policy.cancel_owned_task(
+                    reason=reason, timeout_s=self.cleanup_timeout_s
+                )
+            except Exception as exc:
+                self.cleanup_warning = f"Task cleanup could not be verified: {exc}"
+            self._cleanup_attempted = True
+            self._append_audit("task_cleanup", reason=reason, warning=self.cleanup_warning)
+            return self.cleanup_warning
+
+    async def _interrupt_run(self) -> bool:
         if self._active_run_id is None or self._transport is None:
+            # A prompt can still be opening the worker or refreshing tools.
+            if self._starting_run:
+                self._interrupting = True
             return False
-        # Interrupt bounded tool observation/approval promptly so _receive_run
-        # can consume the Core's aborted settlement. The remote Action/Session
-        # is deliberately left untouched; AgentTask durable state remains.
+        self._interrupting = True
         self._cancel_active_tool()
         try:
             await self._transport.send(
@@ -624,8 +681,11 @@ class AgentHost:
         )
 
     async def close(self) -> None:
-        """Close the Core and the Host-side Forge client."""
+        """Close the Core and clean up owned work unless explicitly paused."""
+        self._interrupting = True
         self._cancel_active_tool()
+        if not self._paused and not self._cleanup_attempted:
+            await self.cancel_owned_task(reason="agent_closed")
         transport = self._transport
         self._transport = None
         if transport is not None:
@@ -783,8 +843,14 @@ class AgentHost:
 
     def _cancel_active_tool(self) -> None:
         task = self._active_tool_task
-        if task is not None and not task.done():
+        if task is not None and not task.done() and not task.cancelling():
             task.cancel()
+
+    async def _wait_for_interrupted_tool(self) -> None:
+        # A late admission receipt must reach the journal even on pause.
+        tool = self._active_tool_task
+        if tool is not None and not tool.done() and tool.cancelling():
+            await asyncio.gather(tool, return_exceptions=True)
 
     async def _run_inflight_tool(self, operation: Coroutine[Any, Any, None]) -> None:
         """Run one Host tool operation as a cancellable task during receive.
@@ -1011,6 +1077,15 @@ class AgentHost:
 
     def _context_text(self) -> str:
         context = self.tool_policy.context_text()
+        if self.coding_tools:
+            context += (
+                "\nUse read({path: result_file}) for benchmark JSON. Relative paths use "
+                f"the Agent workspace {self._agent_working_dir}. Prefer an absolute result_file. "
+                "Older Skills may call read_file, write_file, edit_file, list_dir or exec. "
+                "Their current equivalents are read, write, edit, ls and bash."
+            )
+        else:
+            context += "\nLocal coding tools are disabled. Do not invent benchmark file contents."
         if self._last_refresh_error:
             context += (
                 "\nHost declaration refresh error: " + self._last_refresh_error

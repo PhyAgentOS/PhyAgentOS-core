@@ -139,7 +139,9 @@ paos agent --model-input text,image --thinking-level medium
 paos agent --no-coding-tools  # disable local coding tools when not wanted
 ```
 
-Two slash commands are available in interactive chat, `/compact [instructions]` to compact the context manually and `/exit` (or `/quit`) to leave.
+Use `/compact [instructions]` to compact context and `/cancel` to cancel this conversation’s task.
+`/exit`, `/quit` and Ctrl+C request cleanup. Use `/pause` to leave the task running and resume with
+`paos agent -c <conversation-id>`. For an interrupted benchmark, see [ordered cleanup and recovery](docs/forge/README.md#8-host-task-model).
 
 Other common flags include `--context-window`, `--reserve-tokens`, `--keep-recent-tokens`, `--reasoning/--no-reasoning`, and `--system-prompt`. For local testing without a real model, pass `--provider fake --fake-response "..."`.
 

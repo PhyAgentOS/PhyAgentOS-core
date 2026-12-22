@@ -1456,3 +1456,192 @@ async def test_concurrent_submit_cannot_take_over_core_reader(tmp_path: Path, pa
         resume.set()
         await first
         await host.close()
+
+
+@pytest.mark.parametrize("mode", ["pause", "abort", "ctrl_c", "close", "other"])
+async def test_host_interrupt_cleans_only_owned_task(tmp_path: Path, mode: str) -> None:
+    from types import SimpleNamespace
+
+    from test_agent_forge_operations import Env, MockGateway, _create_task, _posts, _start_session
+
+    env = Env(tmp_path, MockGateway())
+    tid = await _create_task(env)
+    iid = await _start_session(env, tid)
+    started = asyncio.Event()
+
+    async def send(transport: FakeTransport, message: dict[str, Any]) -> None:
+        if message["type"] == "open":
+            await transport.emit(opened_message(message))
+        elif message["type"] == "prompt":
+            started.set()
+        elif message["type"] == "abort":
+            await transport.emit({"type": "run_settled", "run_id": message["run_id"], "status": "aborted"})
+
+    async def factory() -> CoreTransport:
+        transport = FakeTransport(send)
+        await transport.emit({"type": "ready", "protocol_version": PROTOCOL_VERSION})
+        return transport
+
+    store = ConversationStore(tmp_path / "conversations")
+    owner = "different" if mode == "other" else "conversation_test"
+    host = AgentHost(
+        store.create(owner), store=store, model=ModelConfig(provider="fake", model="fake"),
+        transport_factory=factory, active_runtime=env.runtime, runtime_provider=lambda: env.runtime,
+        task_workspace=str(tmp_path), catalog=SimpleNamespace(
+            get=lambda _: SimpleNamespace(tools_for_profile=lambda _: ["demo.session"]),
+            list=lambda: [],
+        ),
+        state_store=SimpleNamespace(load=lambda _: SimpleNamespace(
+            status="running", runtime_instance_id=env.runtime.runtime_instance_id,
+        )),
+        cleanup_timeout_s=0.05,
+    )
+    before = len(env.gateway.requests)
+    run = asyncio.create_task(host.submit("observe"))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        if mode == "ctrl_c":
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await run
+        elif mode != "close":
+            assert await (host.pause() if mode == "pause" else host.abort())
+            assert (await run).status == "aborted"
+    finally:
+        await host.close()
+        if not run.done():
+            run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+        await env.close()
+    controls = [p for _, p, _ in _posts(env.gateway, before)]
+    protected = mode in {"pause", "other"}
+    assert controls == ([] if protected else [f"/invocations/{iid}/stop"])
+    current = env.ops.coordinator.get_task(tid)
+    assert current.status.value == ("executing" if protected else "cancelling")
+    if not protected:
+        assert host.cleanup_warning and "--cancel-task" in host.cleanup_warning
+
+
+def test_sdk_coding_tools_follow_config_and_explicit_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    store = ConversationStore(tmp_path / "sessions")
+    conversation = store.create("tool-default")
+    kwargs = dict(store=store, model=ModelConfig(provider="fake", model="fake"))
+    assert AgentHost(conversation, **kwargs).coding_tools
+    assert not AgentHost(conversation, **kwargs, coding_tools=False).coding_tools
+    config = tmp_path / ".PhyAgentOS" / "config.json"
+    config.parent.mkdir(exist_ok=True)
+    config.write_text('{"agentHost":{"codingTools":false}}')
+    assert not AgentHost(conversation, **kwargs).coding_tools
+    assert AgentHost(conversation, **kwargs, coding_tools=True).coding_tools
+
+
+@pytest.mark.parametrize("command", ["/pause", "/cancel", "yes", "no"])
+async def test_chat_has_one_reader_for_interrupts_and_approvals(
+    command: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from PhyAgentOS.interfaces.tui.agent_chat import AgentChatTUI
+
+    chat = AgentChatTUI()
+    lines: asyncio.Queue[str] = asyncio.Queue()
+    decisions = []
+    calls = []
+    monkeypatch.setattr(chat, "_read_line", lines.get)
+    approval_started = asyncio.Event()
+    settled = asyncio.Event()
+
+    async def submit(text: str, **kwargs: Any) -> Any:
+        assert text == "benchmark"
+        approval_started.set()
+        try:
+            decisions.append(await chat.confirm("Allow start?"))
+            return SimpleNamespace(ok=True)
+        finally:
+            settled.set()
+
+    async def pause() -> None:
+        assert not settled.is_set()
+        calls.append("pause")
+        chat._approval.cancel()
+
+    async def abort() -> None:
+        assert not settled.is_set()
+        calls.append("abort")
+        chat._approval.cancel()
+
+    host = SimpleNamespace(
+        conversation_id="example", tools=[], submit=submit, pause=pause, abort=abort,
+        cleanup_warning=None,
+    )
+    lines.put_nowait("benchmark")
+    session = asyncio.create_task(chat.run(host, None))
+    await asyncio.wait_for(approval_started.wait(), 1)
+    lines.put_nowait(command)
+    await asyncio.wait_for(settled.wait(), 2)
+    if command != "/pause":
+        lines.put_nowait("/exit")
+    assert await asyncio.wait_for(session, 2) == 0
+    assert calls == {"/pause": ["pause"], "/cancel": ["abort"]}.get(command, [])
+    assert decisions == {"yes": [True], "no": [False]}.get(command, [])
+
+
+@pytest.mark.parametrize("command", ["/pause", "/cancel"])
+async def test_chat_controls_interrupt_a_running_turn(
+    tmp_path: Path, command: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PhyAgentOS.interfaces.tui.agent_chat import AgentChatTUI
+
+    lines: asyncio.Queue[str] = asyncio.Queue()
+    chat = AgentChatTUI()
+    monkeypatch.setattr(chat, "_read_line", lines.get)
+    requests = []
+
+    async def send(transport: FakeTransport, message: dict[str, Any]) -> None:
+        if message["type"] == "open":
+            await transport.emit(opened_message(message))
+        elif message["type"] == "prompt":
+            lines.put_nowait(command)
+        elif message["type"] == "abort":
+            requests.append("abort")
+            await transport.emit({"type": "run_settled", "run_id": message["run_id"], "status": "aborted"})
+            lines.put_nowait("/exit")
+
+    async def cleanup(**kwargs: Any) -> None:
+        requests.append("cleanup")
+
+    async def factory() -> CoreTransport:
+        transport = FakeTransport(send)
+        await transport.emit({"type": "ready", "protocol_version": PROTOCOL_VERSION})
+        return transport
+
+    store = ConversationStore(tmp_path)
+    host = AgentHost(
+        store.create("chat"), store=store, model=ModelConfig(provider="fake", model="fake"),
+        transport_factory=factory,
+    )
+    monkeypatch.setattr(host.tool_policy, "cancel_owned_task", cleanup)
+    lines.put_nowait("benchmark")
+    try:
+        assert await asyncio.wait_for(chat.run(host, None), 2) == 0
+    finally:
+        await host.close()
+    assert requests == (["abort"] if command == "/pause" else ["abort", "cleanup"])
+
+
+async def test_worker_exiting_between_terminate_and_kill_is_already_closed() -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from PhyAgentOS.agent_host.worker import SubprocessCoreTransport
+
+    process = Mock(stdin=None, returncode=None)
+    process.wait = AsyncMock(side_effect=TimeoutError)
+    process.kill.side_effect = ProcessLookupError()
+    transport = SubprocessCoreTransport(process)
+    await transport.close()
+    process.terminate.assert_called_once()
+    process.kill.assert_called_once()
+    assert not transport.running

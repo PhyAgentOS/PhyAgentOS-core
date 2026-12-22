@@ -1,5 +1,6 @@
 /** Host/Core wire adapter around the PAOS agent session runtime. */
 
+import { legacyToolDefinitions, localToolTarget } from "./legacy_tools.ts";
 import { randomUUID } from "node:crypto";
 import {
 	existsSync,
@@ -564,6 +565,7 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 			createGrepToolDefinition(cwd),
 			createFindToolDefinition(cwd),
 			createLsToolDefinition(cwd),
+			...legacyToolDefinitions(cwd),
 		];
 		return definitions.map((definition) => ({
 			...definition,
@@ -579,7 +581,7 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 				const toolName = definition.name;
 				const toolCallIdForHost = `${HOST_TOOL_CALL_PREFIX}${toolCallId}`;
 				const input = args as Record<string, unknown>;
-				const mutating = toolName === "bash" || toolName === "edit" || toolName === "write";
+				const mutating = ["bash", "edit", "write"].includes(localToolTarget(toolName));
 				if (signal?.aborted) throw new Error("local coding tool call aborted before Host authorization");
 				const authorizationPromise: Promise<LocalToolAuthorizationMessage> | undefined = mutating
 					? new Promise<LocalToolAuthorizationMessage>((resolve, reject) => {

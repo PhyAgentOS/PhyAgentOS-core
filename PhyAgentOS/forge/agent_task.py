@@ -13,7 +13,7 @@ import json
 import re
 import sqlite3
 import threading
-from collections.abc import Callable, MutableSet, Sequence
+from collections.abc import Awaitable, Callable, MutableSet, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from enum import Enum
@@ -40,6 +40,7 @@ from PhyAgentOS.forge.tool_binding import (
     validate_bound_tool,
 )
 from PhyAgentOS.forge.tool_client import (
+    ForgeAdmissionInterrupted,
     ForgeToolAPIError,
     ForgeToolAPITimeoutError,
     gateway_error_message,
@@ -125,6 +126,9 @@ class ToolExecutionRecord(BaseModel):
     response: dict[str, Any] | None = None
     error: dict[str, Any] | None = None
     rejected_before_dispatch: bool = False
+    # A durable intent can survive the writer. Only a matching reply confirms it.
+    control_requested: bool = False
+    control_confirmed: bool = False
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 
@@ -244,7 +248,8 @@ class AgentTaskStore:
             ).fetchone()
             if active is not None:
                 raise AgentTaskBusyError(
-                    f"AgentTask {active['task_id']} is still non-terminal"
+                    f"AgentTask {active['task_id']} is still non-terminal. Resume its original "
+                    "conversation or ask the operator to run paos skill reconcile <skill>."
                 )
             # A locally failed task may still own a running remote operation.
             # Check the durable journal inside the slot reservation transaction.
@@ -305,6 +310,19 @@ class AgentTaskStore:
             connection.execute("BEGIN IMMEDIATE")
             record = self._get(connection, task_id)
             mutate(record)
+            # Cancellation and the last observation may arrive in either order.
+            # Settle atomically with the evidence, never on a stop acknowledgement.
+            if (
+                record.status == AgentTaskStatus.CANCELLING
+                and record.cancellation_requested
+                and not _pending_controls(record)
+            ):
+                record.status = _cancel_terminal_status(record)
+                record.outcome = (
+                    AgentTaskOutcome.CANCELLED
+                    if record.status == AgentTaskStatus.CANCELLED
+                    else AgentTaskOutcome.TOOL_EXECUTION_FAILED
+                )
             record.updated_at = utc_now()
             if record.terminal and record.terminal_at is None:
                 record.terminal_at = record.updated_at
@@ -321,6 +339,17 @@ class AgentTaskStore:
             self._event(connection, task_id, event_type, payload or {})
             connection.commit()
             return record
+
+    def retire_task(self, task_id: str) -> AgentTaskRecord:
+        """Close the local slot after operator verification of a retired Runtime."""
+        def retire(current: AgentTaskRecord) -> None:
+            if current.terminal:
+                raise AgentTaskError("Task is already terminal")
+            current.status = AgentTaskStatus.FAILED
+            current.outcome = AgentTaskOutcome.TOOL_EXECUTION_FAILED
+            current.cleanup_errors.append("Operator retired Runtime. Remote state not inferred.")
+
+        return self.update(task_id, retire, event_type="task_retired_by_operator")
 
     def active(self) -> AgentTaskRecord | None:
         with self._lock, self._connection() as connection:
@@ -431,6 +460,7 @@ class AgentTaskCoordinator:
         runtime_invocation_ids: MutableSet[str] | None = None,
         runtime_session_ids: MutableSet[str] | None = None,
         runtime_task_binding_ids: MutableSet[str] | None = None,
+        control_guard: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.workspace = Path(workspace).expanduser().resolve()
         self.client = client
@@ -442,6 +472,7 @@ class AgentTaskCoordinator:
         self.runtime_invocation_ids = runtime_invocation_ids
         self.runtime_session_ids = runtime_session_ids
         self.runtime_task_binding_ids = runtime_task_binding_ids
+        self.control_guard = control_guard
         self.last_reconciliation: Any | None = None
 
     async def create_task(
@@ -615,20 +646,9 @@ class AgentTaskCoordinator:
                 raise AgentTaskError("Gateway Action response omitted invocation_id")
             if not isinstance(attempt_id, str) or not attempt_id:
                 attempt_id = None
-        except asyncio.CancelledError:
-            self._finish_execution(
-                task_id,
-                record_id,
-                status="unknown",
-                invocation_id=invocation_id,
-                attempt_id=attempt_id,
-                error={
-                    "type": "CancelledError",
-                    "message": (
-                        "dispatch was cancelled before a Gateway response was "
-                        "received; the remote state is unknown"
-                    ),
-                },
+        except asyncio.CancelledError as exc:
+            self._record_interrupted_start(
+                task_id, record_id, exc, semantics="action", timeout_ms=timeout_ms
             )
             raise
         except Exception as exc:
@@ -741,27 +761,7 @@ class AgentTaskCoordinator:
 
     async def cancel_action(self, task_id: str, invocation_id: str) -> dict[str, Any]:
         record = self.require_action_invocation(task_id, invocation_id)
-        if record.terminal:
-            raise AgentTaskError(
-                f"Action invocation {invocation_id!r} is already {record.status}"
-            )
-        task = self.store.get(task_id)
-        try:
-            client = await self._verified_client(task)
-            response = await client.cancel_invocation(invocation_id)
-            check_invocation_id(invocation_id, response)
-        except Exception as exc:
-            self._record_control_error(
-                task_id, record.record_id, exc, event_type="action_cancel_failed"
-            )
-            raise
-        self._record_control_response(
-            task_id,
-            record.record_id,
-            response,
-            event_type="action_cancel_requested",
-        )
-        return response
+        return await self._request_control(task_id, record)
 
     async def start_session(
         self,
@@ -803,20 +803,9 @@ class AgentTaskCoordinator:
                 raise AgentTaskError("Gateway Session response omitted invocation_id")
             if not isinstance(attempt_id, str) or not attempt_id:
                 attempt_id = None
-        except asyncio.CancelledError:
-            self._finish_execution(
-                task_id,
-                record_id,
-                status="unknown",
-                invocation_id=invocation_id,
-                attempt_id=attempt_id,
-                error={
-                    "type": "CancelledError",
-                    "message": (
-                        "dispatch was cancelled before a Gateway response was "
-                        "received; the remote state is unknown"
-                    ),
-                },
+        except asyncio.CancelledError as exc:
+            self._record_interrupted_start(
+                task_id, record_id, exc, semantics="session", timeout_ms=None
             )
             raise
         except Exception as exc:
@@ -902,100 +891,182 @@ class AgentTaskCoordinator:
             raise AgentTaskError(
                 f"{record.ownership}-owned Session must be stopped by its Runtime owner"
             )
-        if record.terminal:
-            raise AgentTaskError(
-                f"Session invocation {invocation_id!r} is already {record.status}"
-            )
-        self.store.update(
-            task_id,
-            lambda current: None,
-            event_type="session_stop_intent",
-            payload={"invocation_id": invocation_id},
-        )
-        task = self.store.get(task_id)
+        return await self._request_control(task_id, record)
+
+    async def _request_control(
+        self, task_id: str, record: ToolExecutionRecord, *,
+        poll: bool = False, retry_unconfirmed: bool = True,
+    ) -> dict[str, Any]:
+        from PhyAgentOS.skill_runtime.locking import SkillOperationBusyError, SkillOperationLock
+
+        # Serialize across Host and operator processes without holding a SQLite
+        # transaction over network I/O. The OS drops the lock on process exit.
         try:
-            client = await self._verified_client(task)
-            response = await client.stop_session(invocation_id)
+            with SkillOperationLock(self.store.root, f"control-{task_id}"):
+                current = _task_execution(self.store.get(task_id), record.record_id)
+                return await self._control_locked(
+                    task_id, current, poll=poll, retry_unconfirmed=retry_unconfirmed,
+                )
+        except SkillOperationBusyError as exc:
+            if poll:
+                return {}
+            raise AgentTaskBusyError("Another control request is in progress") from exc
+
+    async def _control_locked(
+        self, task_id: str, record: ToolExecutionRecord, *,
+        poll: bool, retry_unconfirmed: bool,
+    ) -> dict[str, Any]:
+        invocation_id = record.invocation_id
+        if poll and record.terminal:
+            return {}
+        if not record.task_owned_remote or not invocation_id or record.terminal:
+            raise AgentTaskError(f"Cannot stop {record.record_id} in state {record.status}")
+        if record.control_confirmed and not poll:
+            raise AgentTaskError("Control already requested. Poll status.")
+        action = record.semantics == "action"
+        event = "action_cancel" if action else "session_stop"
+        client = await self._verified_client(self.store.get(task_id))
+
+        # First control goes straight to the verified target. Only an existing
+        # intent needs observation before deciding whether a retry is safe.
+        if record.control_requested:
+            observation = await read_invocation(client, invocation_id)
+            if self.control_guard:
+                await self.control_guard()
+            self._observe_invocation(
+                task_id, invocation_id, observation, "action" if action else "session"
+            )
+            data = response_data(observation)
+            phase = str(data.get("phase") or data.get("state") or data.get("status")).lower()
+            status = tool_status_from_response(observation, default="unknown")
+            if (
+                record.control_confirmed
+                or status in REMOTE_TERMINAL_STATUSES
+                or phase in {"stopping", "cancelling", "canceling", "completed"}
+            ):
+                if not poll:
+                    raise AgentTaskError(f"Control not repeated. Gateway phase is {phase}. Poll status.")
+                return observation
+            if not retry_unconfirmed or phase not in {
+                "accepted", "pending", "queued", "dispatching", "starting", "running"
+            }:
+                if not poll:
+                    raise AgentTaskError("Unconfirmed control. Verify the invocation before retrying.")
+                return observation
+            # Revalidate after a potentially long status read.
+            client = await self._verified_client(self.store.get(task_id))
+        if self.control_guard:
+            await self.control_guard()
+
+        def reserve(current: AgentTaskRecord) -> None:
+            item = _task_execution(current, record.record_id)
+            if item.terminal or item.control_confirmed or item.invocation_id != invocation_id:
+                raise AgentTaskError("Control already requested or execution settled. Poll status.")
+            if (current.cancellation_requested or not action) and _pending_controls(current)[0] is not item:
+                raise AgentTaskError("Wait for the dependent execution to finish first")
+            item.control_requested = True
+
+        self.store.update(
+            task_id, reserve, event_type=f"{event}_intent", payload={"invocation_id": invocation_id}
+        )
+        try:
+            response = await (
+                client.cancel_invocation(invocation_id) if action
+                else client.stop_session(invocation_id)
+            )
             check_invocation_id(invocation_id, response)
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             self._record_control_error(
-                task_id, record.record_id, exc, event_type="session_stop_failed"
+                task_id, record.record_id, exc, event_type=f"{event}_failed"
             )
             raise
         self._record_control_response(
-            task_id,
-            record.record_id,
-            response,
-            event_type="session_stop_requested",
+            task_id, record.record_id, response, event_type=f"{event}_requested"
         )
         return response
 
-    async def cancel_task(self, task_id: str, *, reason: str = "agent_requested") -> AgentTaskRecord:
-        task = self.store.get(task_id)
-        self._assert_runtime(task)
-        pending = [
-            item
-            for item in task.execution_records
-            if item.task_owned_remote and not item.terminal and item.invocation_id
-        ]
-        if task.terminal and not pending:
-            return task
-        responses: dict[str, dict[str, Any]] = {}
-        errors: dict[str, dict[str, Any]] = {}
-        for item in pending:
-            invocation_id = item.invocation_id
-            assert invocation_id is not None
-            try:
-                client = await self._verified_client(task)
-                response = (
-                    await client.stop_session(invocation_id)
-                    if item.semantics == "session"
-                    else await client.cancel_invocation(invocation_id)
-                )
-                check_invocation_id(invocation_id, response)
-                responses[invocation_id] = response
-            except Exception as exc:
-                errors[invocation_id] = {
-                    "type": type(exc).__name__,
-                    "message": str(exc),
-                }
-
-        def mutate(current: AgentTaskRecord) -> None:
+    def _begin_cancellation(self, task_id: str, reason: str) -> AgentTaskRecord:
+        def begin(current: AgentTaskRecord) -> None:
+            self._assert_runtime(current)
+            if current.terminal and not _pending_controls(current):
+                return
             current.cancellation_requested = True
-            # A late cancellation can target an unresolved execution of a failed
-            # task. Preserve the local verdict while recording the control request.
             if not current.terminal:
-                current.status = (
-                    AgentTaskStatus.CANCELLING
-                    if any(
-                        item.task_owned_remote and not item.terminal
-                        for item in current.execution_records
-                    )
-                    else _cancel_terminal_status(current)
-                )
-                if current.terminal:
-                    current.outcome = (
-                        AgentTaskOutcome.CANCELLED
-                        if current.status == AgentTaskStatus.CANCELLED
-                        else AgentTaskOutcome.TOOL_EXECUTION_FAILED
-                    )
-            for item in current.execution_records:
-                if item.invocation_id in responses:
-                    item.response = responses[item.invocation_id]
-                    item.updated_at = utc_now()
-                if item.invocation_id in errors:
-                    item.error = errors[item.invocation_id]
-                    item.updated_at = utc_now()
-            current.cleanup_errors.append(f"task cancellation requested: {reason.strip()}")
+                current.status = AgentTaskStatus.CANCELLING
 
-        result = self.store.update(task_id, mutate, event_type="task_cancel_requested")
-        self._release_binding_if_settled(result)
-        if errors:
-            raise AgentTaskError(
-                "Cancellation could not be confirmed for " + ", ".join(errors)
-                + ". Check the recorded errors and poll the original invocations."
+        # Stop accepting new work before the first network await.
+        task = self.store.update(
+            task_id, begin, event_type="task_cancel_requested", payload={"reason": reason}
+        )
+        self._release_binding_if_settled(task)
+        return task
+
+    async def _cancel_next(self, task: AgentTaskRecord) -> AgentTaskRecord:
+        pending = _pending_controls(task)
+        if pending and pending[0].invocation_id and not pending[0].control_confirmed:
+            await self._request_control(task.task_id, pending[0])
+        return self.store.get(task.task_id)
+
+    async def cancel_task(self, task_id: str, *, reason: str = "agent_requested") -> AgentTaskRecord:
+        """Request the next safe stop. Acknowledgement is not terminal evidence."""
+        return await self._cancel_next(self._begin_cancellation(task_id, reason))
+
+    async def cancel_and_wait(
+        self, task_id: str, *, reason: str = "agent_requested", timeout_s: float = 5.0,
+        retry_unconfirmed: bool = True,
+    ) -> AgentTaskRecord:
+        """Drain task-owned work in dependency order, retaining unresolved references."""
+        task = self._begin_cancellation(task_id, reason)
+        try:
+            async with asyncio.timeout(timeout_s):
+                while pending := _pending_controls(task):
+                    target = pending[0]
+                    if not target.invocation_id and target.status != "pending":
+                        break
+                    if self.control_guard:
+                        await self.control_guard()
+                    if target.invocation_id:
+                        await self._request_control(
+                            task_id, target, poll=True, retry_unconfirmed=retry_unconfirmed
+                        )
+                        task = self.store.get(task_id)
+                        updated = _task_execution(task, target.record_id)
+                        # Poll immediately after acknowledgement, then space out reads.
+                        if updated.terminal or (updated.control_confirmed and not target.control_confirmed):
+                            continue
+                    await asyncio.sleep(0.2)
+                    task = self.store.get(task_id)
+        except TimeoutError:
+            # The journal retains the cancellation for an explicit continuation.
+            pass
+        task = self.store.get(task_id)
+        if not _pending_controls(task):
+            self._assert_runtime(task)
+            for tracker, value in self.pending_releases(task):
+                try:
+                    tracker.discard(value)
+                    if value in tracker:
+                        raise RuntimeError("reference still present")
+                except Exception as exc:
+                    raise AgentTaskError(f"Runtime release failed for {value}: {exc}") from exc
+        return task
+
+    def pending_releases(self, task: AgentTaskRecord) -> Iterator[tuple[MutableSet[str], str]]:
+        """Retry local cleanup after a crash or failed write, preserving live shared sessions."""
+        for item in task.execution_records:
+            if not item.terminal or not item.invocation_id or item.semantics == "query":
+                continue
+            tracker = (
+                self.runtime_session_ids if item.semantics == "session" else self.runtime_invocation_ids
             )
-        return self.store.get(task_id)
+            if tracker is not None and item.invocation_id in tracker:
+                yield tracker, item.invocation_id
+        bindings = self.runtime_task_binding_ids
+        if (
+            task.terminal and bindings is not None and task.binding_id in bindings
+            and all(item.semantics == "query" or item.terminal for item in task.execution_records)
+        ):
+            yield bindings, task.binding_id
 
     async def finalize_task(self, task_id: str) -> AgentTaskRecord:
         task = self.store.get(task_id)
@@ -1255,6 +1326,29 @@ class AgentTaskCoordinator:
 
         self.store.update(task_id, mutate, event_type="tool_execution_finished")
 
+    def _record_interrupted_start(
+        self, task_id: str, record_id: str, exc: asyncio.CancelledError,
+        *, semantics: str, timeout_ms: int | None,
+    ) -> None:
+        admission = exc if isinstance(exc, ForgeAdmissionInterrupted) else None
+        response = admission.response if admission else None
+        error = admission.error if admission else None
+        rejected = bool(admission and admission.before_post) or (
+            error is not None and _rejected_before_dispatch(error, timeout_ms=timeout_ms)
+        )
+        invocation_id, attempt_id = _remote_identity(response or error)
+        self._finish_execution(
+            task_id, record_id,
+            status="failed" if rejected else "accepted" if response and invocation_id else "unknown",
+            invocation_id=invocation_id, attempt_id=attempt_id, response=response,
+            rejected_before_dispatch=rejected,
+            error={"type": "CancelledError", "message": str(error or exc)},
+        )
+        if invocation_id:
+            tracker = self.runtime_session_ids if semantics == "session" else self.runtime_invocation_ids
+            if tracker is not None:
+                self._tracker_add(tracker, invocation_id, task_id=task_id, label=semantics)
+
     def _track_remote_identity(
         self,
         task_id: str,
@@ -1365,6 +1459,7 @@ class AgentTaskCoordinator:
     ) -> None:
         def mutate(current: AgentTaskRecord) -> None:
             record = _task_execution(current, record_id)
+            record.control_confirmed = True
             record.response = response
             record.updated_at = utc_now()
 
@@ -1374,12 +1469,14 @@ class AgentTaskCoordinator:
         self,
         task_id: str,
         record_id: str,
-        error: Exception,
+        error: BaseException,
         *,
         event_type: str,
     ) -> None:
         def mutate(current: AgentTaskRecord) -> None:
             record = _task_execution(current, record_id)
+            # A lost reply cannot tell us whether the Gateway received control.
+            # A later explicit retry requires fresh, live execution evidence.
             record.error = {"type": type(error).__name__, "message": str(error)}
             record.updated_at = utc_now()
 
@@ -1468,6 +1565,16 @@ def _owned_execution(
     )
 
 
+def _pending_controls(task: AgentTaskRecord) -> list[ToolExecutionRecord]:
+    # Actions may consume resident services. Unwind task-owned sessions like
+    # a stack (benchmark before policy), including unknowns without an ID.
+    pending = [
+        item for item in reversed(task.execution_records)
+        if item.task_owned_remote and not item.terminal
+    ]
+    return sorted(pending, key=lambda item: item.semantics != "action")
+
+
 def _cancel_terminal_status(task: AgentTaskRecord) -> AgentTaskStatus:
     owned = [item for item in task.execution_records if item.task_owned_remote]
     if not owned or all(
@@ -1522,8 +1629,8 @@ def _query_outcome(response: dict[str, Any]) -> tuple[str, dict[str, Any] | None
     }
 
 
-def _remote_identity(exc: Exception) -> tuple[str | None, str | None]:
-    payload = getattr(exc, "payload", None)
+def _remote_identity(exc: Exception | dict[str, Any] | None) -> tuple[str | None, str | None]:
+    payload = exc if isinstance(exc, dict) else getattr(exc, "payload", None)
     data = response_data(payload) if isinstance(payload, dict) else {}
     invocation_id = data.get("invocation_id")
     attempt_id = data.get("attempt_id")
@@ -1581,6 +1688,8 @@ _PRE_DISPATCH_REJECTION_CODES = frozenset(
 
 
 def _rejected_before_dispatch(exc: Exception, *, timeout_ms: int | None = None) -> bool:
+    if isinstance(exc, ForgeToolAPIError) and exc.before_dispatch:
+        return True
     if isinstance(exc, ForgeToolAPITimeoutError):
         return False
     if getattr(exc, "error_code", None) in _PRE_DISPATCH_REJECTION_CODES:
