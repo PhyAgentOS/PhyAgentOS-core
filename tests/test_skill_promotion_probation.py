@@ -1051,6 +1051,140 @@ class ProbationEvolutionTests(unittest.TestCase):
         self.assertEqual(row.status, "reverted")
         self.assertEqual(self.store.revision_outcome_window(row.probation_id, 1), (0, 1, 1))
 
+    def test_publication_respects_concurrent_save(self) -> None:
+        path = self.workspace.resolve() / "skills/demo-workflow/SKILL.md"
+        manager = self.manager(min_successful_episodes=1)
+        rename = Path.rename
+
+        def edit(source, target):
+            if source == path:
+                source.write_bytes(b"editor saved")
+            return rename(source, target)
+
+        with patch.object(Path, "rename", edit):
+            manager.apply(episode("save"), success_assessment())
+        self.assertEqual(path.read_bytes(), b"editor saved")
+        self.assertFalse(self.store.list_probations())
+        self.assertTrue(self.store.list_events(event_type="revision_publication_conflict"))
+
+    def test_delete_before_publication_is_not_recreated(self) -> None:
+        path = self.workspace.resolve() / "skills/demo-workflow/SKILL.md"
+        manager = self.manager(min_successful_episodes=1)
+        rename = Path.rename
+
+        def delete(source, target):
+            if source == path:
+                source.unlink()
+            return rename(source, target)
+
+        with patch.object(Path, "rename", delete):
+            manager.apply(episode("delete"), success_assessment())
+        self.assertFalse(path.exists())
+        self.assertFalse(self.store.list_probations())
+
+    def test_failed_promotion_commit_compensates_before_retry(self) -> None:
+        path = self.workspace.resolve() / "skills/demo-workflow/SKILL.md"
+        manager = self.manager(min_successful_episodes=1)
+        connect = self.store._connect
+
+        def deny_commit():
+            connection = connect()
+            connection.set_authorizer(
+                lambda action, arg, *_: sqlite3.SQLITE_DENY
+                if action == sqlite3.SQLITE_TRANSACTION and arg == "COMMIT"
+                else sqlite3.SQLITE_OK
+            )
+            return connection
+
+        with patch.object(self.store, "_connect", deny_commit), self.assertRaises(sqlite3.DatabaseError):
+            manager.apply(episode("denied"), success_assessment())
+        self.assertEqual(path.read_text(), SKILL_TEXT)
+        self.assertFalse(self.store.list_probations())
+        self.assertFalse((path.parent / "references/LESSONS.md").exists())
+        fresh = success_assessment()
+        fresh.skill_candidate.steps = ["Fresh independent plan"]
+        manager.apply(episode("fresh"), fresh)
+        self.assertIn("Fresh independent plan", path.read_text())
+        self.assertEqual(self.store.list_candidates()[0].supporting_episode_ids, ["episode_fresh"])
+
+    def test_adoption_rechecks_document_after_claim(self) -> None:
+        manager = self.manager(probation_min_successes=1)
+        self.promote(manager)
+        path = self.workspace.resolve() / "skills/demo-workflow/SKILL.md"
+        claim = self.store.claim_probation_transition
+
+        def edit(row, **kwargs):
+            if row.status == "adopted":
+                path.write_bytes(b"editor saved")
+            return claim(row, **kwargs)
+
+        with patch.object(self.store, "claim_probation_transition", edit):
+            manager.record_episode_outcome(self.probation_episode("good"))
+        self.assertEqual(self.store.list_probations()[0].status, "superseded")
+        self.assertFalse(self.store.list_events(event_type="revision_adopted"))
+
+    def test_decided_replay_refreshes_failed_projection(self) -> None:
+        manager = self.manager(probation_max_failures=1)
+        self.promote(manager)
+        item = self.probation_episode("bad", verdict="failure")
+        with patch.object(manager, "write_lesson_projection", side_effect=OSError), self.assertRaises(OSError):
+            manager.record_episode_outcome(item)
+        manager.record_episode_outcome(item)
+        projection = self.workspace / "skills/demo-workflow/references/LESSONS.md"
+        self.assertIn("Status: reverted", projection.read_text())
+        self.assertEqual(len(self.store.list_events(event_type="revision_reverted")), 1)
+
+    def test_exclusive_restore_preserves_both_concurrent_saves(self) -> None:
+        manager = self.manager(probation_max_failures=1)
+        self.promote(manager)
+        path = self.workspace.resolve() / "skills/demo-workflow/SKILL.md"
+        rename, link = Path.rename, Path.hardlink_to
+
+        def edit(source, target):
+            if source == path:
+                source.write_bytes(b"edit one")
+            return rename(source, target)
+
+        def edit_again(dest, source):
+            if dest == path and source.name == "previous":
+                dest.write_bytes(b"edit two")
+            return link(dest, source)
+
+        with patch.object(Path, "rename", edit), patch.object(Path, "hardlink_to", edit_again):
+            manager.record_episode_outcome(self.probation_episode("bad", verdict="failure"))
+        self.assertEqual(path.read_bytes(), b"edit two")
+        self.assertIn(b"edit one", [p.read_bytes() for p in path.parent.glob("*/previous")])
+
+    def test_pending_publication_requires_original_support_and_proposal(self) -> None:
+        manager = self.manager(min_successful_episodes=1)
+        path = self.workspace.resolve() / "skills/demo-workflow/SKILL.md"
+        item = episode("original")
+        captured = {}
+
+        def interrupt(row):
+            intent = manager.revisions_dir / row.skill_name / f"{row.candidate_id}.json"
+            captured[intent] = intent.read_bytes()
+            captured[path] = path.read_bytes()
+            raise sqlite3.OperationalError
+
+        with patch.object(self.store, "create_probation", interrupt), self.assertRaises(sqlite3.OperationalError):
+            manager.apply(item, success_assessment())
+        # Reconstruct the exact pre-commit files left by abrupt termination.
+        for target, data in captured.items():
+            target.write_bytes(data)
+        self.store = ExperienceStore(self.workspace)
+        manager = self.manager(min_successful_episodes=1)
+        manager.apply(episode("other"), success_assessment())
+        changed = success_assessment()
+        changed.skill_candidate.steps = ["Different proposal"]
+        manager.apply(item, changed)
+        self.assertFalse(self.store.list_candidates())
+        self.assertFalse(self.store.list_probations())
+        self.assertEqual(path.read_bytes(), captured[path])
+        manager.apply(item, success_assessment())
+        self.assertEqual(self.store.list_probations()[0].status, "probation")
+        self.assertEqual(self.store.list_candidates()[0].supporting_episode_ids, [item.episode_id])
+
     def test_config_defaults_aliases_and_validation(self) -> None:
         config = AgentEvolutionConfig()
         self.assertEqual(config.promotion_mode, "guarded_auto")
@@ -1106,6 +1240,7 @@ class ProbationCoordinatorTests(unittest.IsolatedAsyncioTestCase):
             ):
                 for _ in range(3):
                     await coordinator._process_job("job")
+            self.assertEqual(path.read_text(), SKILL_TEXT)
             self.assertEqual(schedule.call_count, 2)
             self.assertEqual(store.job_attempts("job"), 3)
             self.assertEqual(store.pending_jobs(), [])

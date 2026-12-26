@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -28,6 +28,7 @@ class ExperienceStore:
         self.path = root / "experience.sqlite3"
         self._lock = threading.RLock()
         self._transaction: sqlite3.Connection | None = None
+        self.rollback_actions = ExitStack()
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
@@ -60,9 +61,24 @@ class ExperienceStore:
             try:
                 yield connection
                 connection.commit()
+                self.rollback_actions.pop_all()
+            except BaseException:
+                # Compensate before closing the connection releases the writer lock.
+                self.rollback_actions.close()
+                raise
             finally:
                 # Closing an uncommitted connection rolls back all nested operations.
                 self._transaction = None
+
+    @contextmanager
+    def projection_writer(self) -> Iterator[bool]:
+        """Skip speculative snapshots and serialize committed reads through publication."""
+        with self._lock:
+            if self._transaction is not None:
+                yield False
+                return
+            with self.transaction():
+                yield True
 
     def _initialize(self) -> None:
         with self._lock, self._connection() as connection:
