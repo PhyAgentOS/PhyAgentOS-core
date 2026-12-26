@@ -166,6 +166,36 @@ New Skills are written to `workspace/skills/<name>/SKILL.md` with `always: false
 
 Built-in Skills are never modified in place. Their baseline is archived, copied into a workspace override, forced to non-always-on behavior, and then given the managed block. Writes are atomic, old workspace revisions are archived, the Skill is reloaded from workspace, and any failure rolls back the prior file.
 
+### Opt-in probation (canary) mode
+
+`promotionMode` defaults to `guarded_auto`, which keeps the behavior above byte-for-byte. Setting `promotionMode="probation"` adds a post-promotion regression gate without changing the promotion rules themselves:
+
+- A promoted revision enters `probation` instead of `promoted`. The candidate links to a `RevisionProbation` record containing the document digest and baseline reference.
+- Later independent AgentTask episodes are attributed to the revision they actually used, via the episode's `skill_document_sha256` (falling back to the primary activation content digest). Only terminal `success` or `failure`/`replan_required` outcomes count; `inconclusive` and unknown verdicts are ignored.
+- Support is unique on `(probation_id, root_task_id)`, so a replayed or duplicated task counts once.
+- Decisions use a sliding window of the most recent `probationWindowEpisodes` outcomes ordered by task completion time (UTC). Tasks completed before the probation started are excluded. Late delivery cannot reopen a decision. `probationMinSuccesses` independent successes adopt the revision (`adopted`); `probationMaxFailures` failures within the window revert it (`reverted`). Older outcomes stay in the ledger but leave the decision window. If both thresholds are met in the same window, success wins: adoption takes precedence over revert. The adopt/revert transition is a single conditional update, so only one decision wins even if two processes share a workspace.
+- A recovered success (a failed attempt followed by final success) counts as a success and is flagged `recovered`.
+- Revert restores the archived baseline byte-for-byte for a workspace revision, or removes the workspace override for a built-in/created Skill so the built-in baseline (or absence) re-resolves. The probation content is archived first, the restored document is reloaded and validated, and the `revision_reverted` event sets `restored_sha256` to the restored workspace digest or `null` when removing an override. Statistics are retained. A missing or damaged archive, write failure or reload error keeps the probation open for retry and records `revision_revert_failed` when the ledger is available. A concurrent document change takes precedence and supersedes the probation.
+- Publication checks the original bytes or requires an absent override. A JSON intent binds the proposal, support episodes, triggering root, rendered digest and baseline. Only a confirmed installation with matching identity can resume. Older or ambiguous intents require inspection. A conflict records `revision_publication_conflict` when the ledger is available.
+- Only one probation may be open per Skill. A later promotion waits. Detected edits or removal supersede the open revision. Adoption checks the digest again after claiming the decision. Editors can still change the file after that check.
+- Fail-open has two layers. The post-`apply` outcome gate is wrapped by the coordinator: an exception there is logged and never changes the task outcome or the reflection job. Probation code that runs inside `apply` (starting a probation, reconciling drift) follows the same job-level fail-open as all evolution code: an exception fails the reflection job, which runs up to three times in total and then stays failed, while the task outcome is never affected. Budget exhaustion defers the job rather than failing it.
+
+Thresholds (camelCase aliases, each ≥ 1): `probationMinSuccesses` (default 3), `probationMaxFailures` (default 2), `probationWindowEpisodes` (default 12).
+
+#### Recovery after interruption
+
+SQLite and the workspace have separate durability boundaries. Conditional installation uses local hard links and briefly moves the old file out of the way. Readers can see a missing file. A failed transaction attempts conditional compensation. If interrupted, or if storage fails twice, stop all writers and back up the workspace and SQLite database including its WAL before proceeding.
+
+Core stages the replacement and tests hard links before moving the original. A known failed installation or successful compensation retires only that attempt's matching intent. A temporary I/O failure can retry through the reflection job (`revision_publication_retryable`). If an editor wins, the losing episode cannot republish over the edit. A later independent proposal can proceed against the current workspace. Unconfirmed intents found after restart are never automatically cleared.
+
+1. Compare the committed candidate and probation with `revisions/<skill>/candidate_*.json`, `*.rollback`, archived bytes and `skills/<skill>/.paos-change-*/previous`. Check the full document SHA-256. Preserve any external edits and intentional deletions.
+2. A rollback marker for an **open** row suspends automatic decisions. A marker for a committed revert is historical. If the owner confirms the open revision should resume, restore its verified promoted bytes from the archive, move the marker aside and replay the original outcome. If the state is ambiguous, leave automation paused.
+3. For interrupted promotion, retry the same assessment and root only after confirming the installation. If it cannot be verified, reconcile manually with the owner before moving the unresolved intent aside. Never infer permission to recreate a missing override.
+
+After installation or removal, a cleanup warning identifies the Skill and its `.paos-change-*` directory. Check the ledger before intervening. Back up unknown files and any `previous` copy. A leftover `replacement` or `probe` can still be a hard link to the live document. Never edit or truncate it in place. With writers stopped, verify file identity before unlinking a redundant name. Core checks the intent again before confirmation. Only cooperating writers using the SQLite lock are serialized.
+
+`projection.pending` is a marker only. It schedules no background work. The next successful refresh can rebuild the snapshot. Each Skill has a separate projection lock. A concurrent refresh marks the snapshot pending so the writer can reread committed state after publication. Slow file writes do not hold the SQLite writer lock. A failed refresh can leave a stale snapshot and records `lesson_projection_failed` when possible. It does not block outcome accounting. After fixing the filesystem, call `SkillEvolutionManager.write_lesson_projection(skill_name)` to rebuild only the review file. To retry an outcome, pass the original stored episode to `record_episode_outcome(episode)` in probation mode. Replaying a decided episode refreshes the projection without another decision. These are internal Python methods. There is no automatic startup repair or recovery CLI.
+
 ## 9. Persistence and projections
 
 ```text
@@ -178,15 +208,15 @@ Built-in Skills are never modified in place. Their baseline is archived, copied 
 └── references/LESSONS.md
 ```
 
-`experience.sqlite3` is the source of truth and uses SQLite WAL. It stores bindings, episodes, reflection jobs, observations, clusters, unique AgentTask support, cluster jobs, scoped Lessons, candidates, events, and migration metadata.
+`experience.sqlite3` is the source of truth and uses SQLite WAL. It stores bindings, episodes, reflection jobs, observations, clusters, unique AgentTask support, cluster jobs, scoped Lessons, candidates, revision probations, revision outcomes, events, and migration metadata.
 
-`references/LESSONS.md` is generated atomically for review. It separates active/historical Lessons from collecting/blocked clusters and reports independent support and validation state. Manual edits to this projection are not authoritative.
+`references/LESSONS.md` is generated atomically for review. It separates active/historical Lessons from collecting/blocked clusters and reports independent support and validation state. In probation mode it also appends a `Revision Probation` section per Skill with each probation's status, revision, document digest, independent success/failure counts, and observed window; the section lists every open probation plus the five most recently decided ones so it does not grow unboundedly. Manual edits to this projection are not authoritative.
 
 The root `LESSONS.md` is preserved. On first evolution startup, legacy `- Lesson:` entries are imported once as inactive, unbound records. While evolution is enabled, the root file is neither global Agent context nor Forge Verifier input. Pre-cluster active database Lessons are also deactivated and must be reconstructed from known source roots, synthesized, and validated before reactivation. Disabling evolution restores the former global Agent-context, verifier-input, and verifier-append behavior without deleting evolution data.
 
 ## 10. Observability and extension
 
-Structured events include episode creation, assessment completion, eligibility rejection, observation clustering, cluster support/block/activation, Lesson supersession/retirement, candidate support/block/promotion, validation rejection, budget deferral, built-in baseline archive, and revision rollback. Operational logs use IDs and bounded summaries rather than raw sensitive values.
+Structured events include episode creation, assessment completion, eligibility rejection, observation clustering, cluster support/block/activation, Lesson supersession/retirement, candidate support/block/promotion, validation rejection, budget deferral, built-in baseline archive, and revision rollback. Probation mode adds probation start/adopt/revert/supersede, revision outcome recording, candidate promotion deferral/supersession/adoption/reversion, and revert failure. Operational logs use IDs and bounded summaries rather than raw sensitive values.
 
 To add another trusted task outcome provider:
 

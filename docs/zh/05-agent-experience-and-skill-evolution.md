@@ -166,6 +166,36 @@ Learned workflow 内容只允许 trigger/description、preconditions、通用 st
 
 Built-in Skill 永不原地修改：基线先归档，再复制为 workspace override，强制非 always-on，然后加入 managed block。写入使用原子替换，旧 workspace revision 归档，随后从 workspace reload；任何失败都会回滚原文件。
 
+### 可选 probation（canary）模式
+
+`promotionMode` 默认 `guarded_auto`，逐字节保持上述行为。设置 `promotionMode="probation"` 会在晋升后增加一道回归门控，但不改变晋升规则本身：
+
+- 晋升后的 revision 进入 `probation` 而非 `promoted`。候选通过 ID 关联一条 `RevisionProbation` 记录，其中保存晋升文档摘要和基线引用。
+- 后续独立 AgentTask episode 通过 episode 的 `skill_document_sha256`（回退到 primary activation 内容 digest）归因到它实际使用的 revision。只有终态 `success` 或 `failure`/`replan_required` 计数；`inconclusive` 与未知 verdict 忽略。
+- 支持计数在 `(probation_id, root_task_id)` 上唯一，因此 replay 或重复任务只计一次。
+- 决策使用最近 `probationWindowEpisodes` 个 outcome 的滑动窗口，按任务完成时间（UTC）排序。观察期开始前已完成的任务不计入，迟到的结果不会重开已结束的观察期。窗口内 `probationMinSuccesses` 个独立成功采纳该 revision（`adopted`）；`probationMaxFailures` 个失败则回滚（`reverted`）。更早的 outcome 保留在账本中，但离开决策窗口。若同一窗口内两个阈值同时满足，成功优先：采纳优先于回滚。采纳/回滚状态转换是单条条件更新，因此即使两个进程共享同一 workspace，也只有一个决策生效。
+- 恢复成功（失败 attempt 后最终成功）计为成功，并标记 `recovered`。
+- 回滚对 workspace revision 逐字节还原已归档基线；对 built-in/created Skill 则移除 workspace override，使 built-in 基线（或无文件状态）重新解析。probation 内容先归档，还原文档重新 reload 并校验，`revision_reverted` 事件的 `restored_sha256` 记录恢复后的工作区文档摘要，移除覆盖时为 `null`，统计保留。归档缺失或损坏、写入或重载失败时，观察期保留以便重试，账本可用时记录 `revision_revert_failed`。若检测到并发改写，则保留新文档并将观察期标为 `superseded`。
+- 发布时核对原始字节，原先没有覆盖文件时只允许排他创建。JSON 意图关联提案、支持回合、触发根任务、渲染摘要和基线。只有已确认安装且身份相符时才允许续办；旧意图或歧义状态需人工核查。账本可用时记录冲突事件 `revision_publication_conflict`。
+- 每个 Skill 同时只允许一个观察期，后续晋升等待。检测到人工编辑或删除时，开放的修订标记为 `superseded`。采纳在取得决策权后再次核对摘要，无法阻止编辑器在最后一次检查后改写。
+- fail-open 分两层。`apply` 之后的 outcome 门控由 coordinator 包裹：其中异常只记录日志，绝不改变任务结果或反思 job。在 `apply` 内部运行的 probation 代码（启动 probation、reconcile drift）与所有 evolution 代码遵循相同的 job 级 fail-open：异常会使反思 job 失败，总共最多执行三次后保持 failed，但任务结果绝不受影响。预算耗尽时延后 job 而非失败。
+
+阈值（camelCase 别名，均 ≥ 1）：`probationMinSuccesses`（默认 3）、`probationMaxFailures`（默认 2）、`probationWindowEpisodes`（默认 12）。
+
+#### 中断恢复
+
+SQLite 和工作区文件分别持久化。条件安装依赖本地硬链接，会短暂移出旧文件，读者可能看到文件缺失。事务失败时尝试按预期字节补偿。进程中断或存储再次失败时，先停止所有写者，备份工作区和包含 WAL 的 SQLite 数据库。
+
+Core 在移出原件前暂存替换内容并测试硬链接。已知未安装或已成功撤销时，只清除与本次尝试身份一致的意图。临时 I/O 错误由反思任务重试，记录 `revision_publication_retryable`。若编辑者先保存或删除，发生冲突的回合不能重投覆盖该编辑，后续独立提案可按当前工作区重新评估。重启时发现的未确认意图不会自动清除。
+
+1. 对照已提交的候选和观察期、`revisions/<skill>/candidate_*.json`、`*.rollback`、归档及 `skills/<skill>/.paos-change-*/previous`，核对完整文档 SHA-256。保留人工改写和有意删除。
+2. 开放观察期若有回退标记，自动决策暂停。已提交回退的标记仅作历史记录。仅当负责人确认要恢复开放修订时，才从归档还原核验过的晋升字节，移走标记并重投原结果。状态不明时保持暂停。
+3. 晋升中断后，确认安装身份再用原评估和原根任务重试。无法确认时，先与负责人核清实际状态，再移走未决意图。不要因覆盖文件缺失就自动重建。
+
+安装或移除后的清理警告会指出 Skill 和对应的 `.paos-change-*` 目录。干预前先核对账本，备份未知文件和 `previous` 副本。残留的 `replacement` 或 `probe` 可能仍是生效文档的硬链接，不要就地编辑或截断。停写并核实文件身份后，才能解除冗余链接。确认安装前再次核对意图，只有遵循 SQLite 写锁的写者才会串行执行。
+
+`projection.pending` 只是标记，不会自行调度后台任务。下一次成功刷新可重建快照。每个 Skill 独立锁定审阅文件。并发刷新会留下待刷新标记，写者发布后可重读已提交状态。慢文件写入不占用 SQLite 写锁。刷新失败可能留下旧快照，账本可用时记录 `lesson_projection_failed`，不阻止结果入账。修复文件系统后，调用 `SkillEvolutionManager.write_lesson_projection(skill_name)` 可仅重建审阅文件。重投结果时，在观察期模式下把原始已存回合交给 `record_episode_outcome(episode)`。已决结果只刷新投影，不重复决策。两者都是内部 Python 方法，没有启动时自动修复或恢复命令行入口。
+
 ## 9. 持久化与投影
 
 ```text
@@ -178,15 +208,15 @@ Built-in Skill 永不原地修改：基线先归档，再复制为 workspace ove
 └── references/LESSONS.md
 ```
 
-`experience.sqlite3` 是事实源，采用 SQLite WAL，保存 binding、episode、reflection job、observation、cluster、AgentTask 唯一支持、cluster job、scoped Lesson、candidate、event 和 migration metadata。
+`experience.sqlite3` 是事实源，采用 SQLite WAL，保存 binding、episode、reflection job、observation、cluster、AgentTask 唯一支持、cluster job、scoped Lesson、candidate、revision probation、revision outcome、event 和 migration metadata。
 
-`references/LESSONS.md` 为人工审阅原子生成，分开展示 active/历史 Lesson 与 collecting/blocked cluster，并显示独立支持与校验状态。人工修改该投影不会改变事实源。
+`references/LESSONS.md` 为人工审阅原子生成，分开展示 active/历史 Lesson 与 collecting/blocked cluster，并显示独立支持与校验状态。probation 模式下还会按 Skill 追加 `Revision Probation` 区块，列出每个 probation 的状态、revision、文档 digest、独立成功/失败计数与观测窗口；该区块列出所有 open probation 以及最近 5 个已决出的 probation，避免无限增长。人工修改该投影不会改变事实源。
 
 根目录 `LESSONS.md` 保留。Evolution 首次启动时，将旧 `- Lesson:` 条目一次性导入为 inactive、unbound record。启用 evolution 时，根目录文件既不是全局 Agent context，也不作为 Forge Verifier 输入。数据库中 pre-cluster active Lesson 也会降级，并依据已知 source roots 重建；只有重新合成和校验后才能 active。关闭 evolution 会恢复原来的全局 Agent context、Verifier 输入和 Verifier append 行为，但不删除 evolution 数据。
 
 ## 10. 可观测性与扩展
 
-结构化事件包括 episode created、assessment completed、eligibility rejected、observation clustered、cluster supported/blocked/activated、Lesson superseded/retired、candidate supported/blocked/promoted、validation rejected、budget deferred、built-in baseline archived 和 revision rolled back。运行日志使用 ID 与有限摘要，不记录原始敏感值。
+结构化事件包括 episode created、assessment completed、eligibility rejected、observation clustered、cluster supported/blocked/activated、Lesson superseded/retired、candidate supported/blocked/promoted、validation rejected、budget deferred、built-in baseline archived 和 revision rolled back。probation 模式新增 probation start/adopt/revert/supersede、revision outcome recorded、candidate promotion deferred/superseded/adopted/reverted 和 revert failed。运行日志使用 ID 与有限摘要，不记录原始敏感值。
 
 接入另一个可信任务 outcome provider 时：
 

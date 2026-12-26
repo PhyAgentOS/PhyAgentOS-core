@@ -5,13 +5,15 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from PhyAgentOS.agent.experience.contracts import (
     FailureObservation,
     LessonCluster,
+    RevisionOutcome,
+    RevisionProbation,
     ScopedLesson,
     SkillCandidate,
     TaskEpisode,
@@ -25,6 +27,8 @@ class ExperienceStore:
         root.mkdir(parents=True, exist_ok=True)
         self.path = root / "experience.sqlite3"
         self._lock = threading.RLock()
+        self._transaction: sqlite3.Connection | None = None
+        self.rollback_actions = ExitStack()
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
@@ -35,11 +39,41 @@ class ExperienceStore:
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
+        # All callers hold the store lock, including nested projection reads.
+        if self._transaction is not None:
+            yield self._transaction
+            return
         connection = self._connect()
         try:
             yield connection
         finally:
             connection.close()
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Serialize probation writers across processes and commit only at the outer edge."""
+        with self._lock, self._connection() as connection:
+            if self._transaction is not None:
+                yield connection
+                return
+            connection.execute("BEGIN IMMEDIATE")
+            self._transaction = connection
+            try:
+                yield connection
+                connection.commit()
+                self.rollback_actions.pop_all()
+            except BaseException:
+                # Compensate before closing the connection releases the writer lock.
+                self.rollback_actions.close()
+                raise
+            finally:
+                # Closing an uncommitted connection rolls back all nested operations.
+                self._transaction = None
+
+    @property
+    def in_transaction(self) -> bool:
+        with self._lock:
+            return self._transaction is not None
 
     def _initialize(self) -> None:
         with self._lock, self._connection() as connection:
@@ -123,6 +157,29 @@ class ExperienceStore:
                 );
                 CREATE INDEX IF NOT EXISTS candidates_status_idx
                     ON skill_candidates(status, updated_at);
+                CREATE TABLE IF NOT EXISTS revision_probations (
+                    probation_id TEXT PRIMARY KEY,
+                    candidate_id TEXT NOT NULL,
+                    skill_name TEXT NOT NULL,
+                    document_sha256 TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    record_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS probations_skill_status_idx
+                    ON revision_probations(skill_name, status, updated_at);
+                CREATE TABLE IF NOT EXISTS revision_outcomes (
+                    probation_id TEXT NOT NULL,
+                    root_task_id TEXT NOT NULL,
+                    episode_id TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    recovered INTEGER NOT NULL DEFAULT 0,
+                    record_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (probation_id, root_task_id)
+                );
+                CREATE INDEX IF NOT EXISTS revision_outcomes_recent_idx
+                    ON revision_outcomes(probation_id, created_at);
                 CREATE TABLE IF NOT EXISTS evolution_events (
                     event_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     event_type TEXT NOT NULL,
@@ -360,13 +417,11 @@ class ExperienceStore:
     def update_lesson(
         self, lesson_id: str, mutate: Callable[[ScopedLesson], None], *, event_type: str
     ) -> ScopedLesson | None:
-        with self._lock, self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self.transaction() as connection:
             row = connection.execute(
                 "SELECT record_json FROM scoped_lessons WHERE lesson_id = ?", (lesson_id,)
             ).fetchone()
             if row is None:
-                connection.rollback()
                 return None
             lesson = ScopedLesson.model_validate_json(row["record_json"])
             mutate(lesson)
@@ -385,7 +440,6 @@ class ExperienceStore:
                 ),
             )
             self._event(connection, event_type, lesson_id, {})
-            connection.commit()
         return lesson
 
     def list_lessons(
@@ -584,8 +638,7 @@ class ExperienceStore:
 
     def update_cluster(self, cluster: LessonCluster, *, event_type: str) -> None:
         cluster.updated_at = utc_now()
-        with self._lock, self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self.transaction() as connection:
             connection.execute(
                 "UPDATE lesson_clusters SET skill_name = ?, workflow_key = ?, "
                 "pattern_key = ?, status = ?, record_json = ?, updated_at = ? "
@@ -601,7 +654,6 @@ class ExperienceStore:
                 ),
             )
             self._event(connection, event_type, cluster.cluster_id, {})
-            connection.commit()
 
     def enqueue_cluster_job(self, cluster_id: str) -> None:
         now = utc_now().isoformat()
@@ -667,8 +719,7 @@ class ExperienceStore:
             connection.commit()
 
     def upsert_candidate(self, candidate: SkillCandidate) -> SkillCandidate:
-        with self._lock, self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self.transaction() as connection:
             row = connection.execute(
                 "SELECT record_json FROM skill_candidates WHERE candidate_id = ?",
                 (candidate.candidate_id,),
@@ -683,7 +734,14 @@ class ExperienceStore:
                 )
                 current.proposal = candidate.proposal
                 current.updated_at = utc_now()
-                if current.status not in {"promoted", "rejected"}:
+                if current.status not in {
+                    "promoted",
+                    "rejected",
+                    "probation",
+                    "adopted",
+                    "reverted",
+                    "superseded",
+                }:
                     current.status = candidate.status
                     current.blocked_by_lesson_ids = candidate.blocked_by_lesson_ids
                     current.validation_errors = candidate.validation_errors
@@ -710,13 +768,11 @@ class ExperienceStore:
                 candidate.candidate_id,
                 {"support_count": len(candidate.supporting_episode_ids)},
             )
-            connection.commit()
         return candidate
 
     def update_candidate(self, candidate: SkillCandidate, *, event_type: str) -> None:
         candidate.updated_at = utc_now()
-        with self._lock, self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self.transaction() as connection:
             connection.execute(
                 "UPDATE skill_candidates SET status = ?, record_json = ?, updated_at = ? "
                 "WHERE candidate_id = ?",
@@ -728,7 +784,6 @@ class ExperienceStore:
                 ),
             )
             self._event(connection, event_type, candidate.candidate_id, {})
-            connection.commit()
 
     def list_candidates(self, *, active_only: bool = False) -> list[SkillCandidate]:
         where = " WHERE status IN ('collecting', 'blocked')" if active_only else ""
@@ -738,12 +793,198 @@ class ExperienceStore:
             ).fetchall()
         return [SkillCandidate.model_validate_json(row["record_json"]) for row in rows]
 
+    def get_candidate(self, candidate_id: str) -> SkillCandidate | None:
+        with self._lock, self._connection() as connection:
+            row = connection.execute(
+                "SELECT record_json FROM skill_candidates WHERE candidate_id = ?",
+                (candidate_id,),
+            ).fetchone()
+        return SkillCandidate.model_validate_json(row["record_json"]) if row else None
+
+    def create_probation(self, probation: RevisionProbation) -> RevisionProbation:
+        """Insert a probation idempotently and return the committed row.
+
+        The id is deterministic in (candidate_id, document_sha256), so a retry after a
+        crash must reuse an existing row rather than raise IntegrityError or reset a
+        probation that another path already decided.
+        """
+        with self.transaction() as connection:
+            inserted = (
+                connection.execute(
+                    "INSERT OR IGNORE INTO revision_probations "
+                    "(probation_id, candidate_id, skill_name, document_sha256, status, "
+                    "record_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        probation.probation_id,
+                        probation.candidate_id,
+                        probation.skill_name,
+                        probation.document_sha256,
+                        probation.status,
+                        probation.model_dump_json(),
+                        probation.updated_at.isoformat(),
+                    ),
+                ).rowcount
+                > 0
+            )
+            if inserted:
+                self._event(
+                    connection,
+                    "revision_probation_started",
+                    probation.probation_id,
+                    {
+                        "candidate_id": probation.candidate_id,
+                        "skill": probation.skill_name,
+                        "document_sha256": probation.document_sha256,
+                        "target_revision": probation.target_revision,
+                        "baseline_kind": probation.baseline_kind,
+                    },
+                )
+            row = connection.execute(
+                "SELECT record_json FROM revision_probations WHERE probation_id = ?",
+                (probation.probation_id,),
+            ).fetchone()
+        return RevisionProbation.model_validate_json(row["record_json"])
+
+    def get_probation(self, probation_id: str) -> RevisionProbation | None:
+        with self._lock, self._connection() as connection:
+            row = connection.execute(
+                "SELECT record_json FROM revision_probations WHERE probation_id = ?",
+                (probation_id,),
+            ).fetchone()
+        return RevisionProbation.model_validate_json(row["record_json"]) if row else None
+
+    def list_probations(
+        self, *, skill_name: str | None = None, status: str | None = None
+    ) -> list[RevisionProbation]:
+        clauses, params = [], []
+        if skill_name is not None:
+            clauses.append("skill_name = ?")
+            params.append(skill_name)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self._lock, self._connection() as connection:
+            rows = connection.execute(
+                "SELECT record_json FROM revision_probations" + where + " ORDER BY updated_at DESC",
+                tuple(params),
+            ).fetchall()
+        return [RevisionProbation.model_validate_json(row["record_json"]) for row in rows]
+
+    def claim_probation_transition(
+        self, probation: RevisionProbation, *, expected_status: str = "probation"
+    ) -> bool:
+        """Atomically move a probation to ``probation.status`` only if it is still expected.
+
+        The conditional UPDATE makes the adopt/revert decision a single winner even when
+        two processes share one workspace; the loser gets False and performs no side effects.
+        No audit event is written here — the caller records it after the transition succeeds.
+        """
+        probation.updated_at = utc_now()
+        with self.transaction() as connection:
+            rowcount = connection.execute(
+                "UPDATE revision_probations SET status = ?, record_json = ?, updated_at = ? "
+                "WHERE probation_id = ? AND status = ?",
+                (
+                    probation.status,
+                    probation.model_dump_json(),
+                    probation.updated_at.isoformat(),
+                    probation.probation_id,
+                    expected_status,
+                ),
+            ).rowcount
+        return rowcount > 0
+
+    def record_revision_outcome(self, outcome: RevisionOutcome) -> bool:
+        """Persist one attributed outcome; each root task counts at most once."""
+        with self.transaction() as connection:
+            if not connection.execute(
+                "SELECT 1 FROM revision_probations WHERE probation_id = ? AND status = 'probation'",
+                (outcome.probation_id,),
+            ).fetchone():
+                return False
+            inserted = connection.execute(
+                "INSERT OR IGNORE INTO revision_outcomes "
+                "(probation_id, root_task_id, episode_id, outcome, recovered, "
+                "record_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    outcome.probation_id,
+                    outcome.root_task_id,
+                    outcome.episode_id,
+                    outcome.outcome,
+                    int(outcome.recovered),
+                    outcome.model_dump_json(),
+                    outcome.created_at.isoformat(),
+                ),
+            ).rowcount > 0
+            if inserted:
+                self._event(
+                    connection,
+                    "revision_outcome_recorded",
+                    outcome.probation_id,
+                    {
+                        "root_task_id": outcome.root_task_id,
+                        "outcome": outcome.outcome,
+                        "recovered": outcome.recovered,
+                    },
+                )
+        return inserted
+
+    def revision_outcome_window(
+        self, probation_id: str, window: int
+    ) -> tuple[int, int, int]:
+        """Count successes, failures, and total over the most recent independent outcomes."""
+        with self._lock, self._connection() as connection:
+            rows = connection.execute(
+                "SELECT outcome FROM revision_outcomes WHERE probation_id = ? "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (probation_id, max(1, int(window))),
+            ).fetchall()
+        successes = sum(1 for row in rows if row["outcome"] == "success")
+        failures = sum(1 for row in rows if row["outcome"] == "failure")
+        return successes, failures, len(rows)
+
+    def list_revision_outcomes(self, probation_id: str) -> list[RevisionOutcome]:
+        with self._lock, self._connection() as connection:
+            rows = connection.execute(
+                "SELECT record_json FROM revision_outcomes WHERE probation_id = ? "
+                "ORDER BY created_at, rowid",
+                (probation_id,),
+            ).fetchall()
+        return [RevisionOutcome.model_validate_json(row["record_json"]) for row in rows]
+
     def record_event(
         self, event_type: str, subject_id: str, payload: dict[str, Any] | None = None
     ) -> None:
-        with self._lock, self._connection() as connection:
+        with self.transaction() as connection:
             self._event(connection, event_type, subject_id, payload or {})
-            connection.commit()
+
+    def list_events(
+        self, *, event_type: str | None = None, subject_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        clauses, params = [], []
+        if event_type is not None:
+            clauses.append("event_type = ?")
+            params.append(event_type)
+        if subject_id is not None:
+            clauses.append("subject_id = ?")
+            params.append(subject_id)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self._lock, self._connection() as connection:
+            rows = connection.execute(
+                "SELECT event_type, subject_id, created_at, payload_json "
+                "FROM evolution_events" + where + " ORDER BY event_id",
+                tuple(params),
+            ).fetchall()
+        return [
+            {
+                "event_type": row["event_type"],
+                "subject_id": row["subject_id"],
+                "created_at": row["created_at"],
+                "payload": json.loads(row["payload_json"]),
+            }
+            for row in rows
+        ]
 
     def metadata(self, key: str) -> str | None:
         with self._lock, self._connection() as connection:
