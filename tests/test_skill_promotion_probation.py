@@ -1081,6 +1081,13 @@ class ProbationEvolutionTests(unittest.TestCase):
             manager.apply(episode("delete"), success_assessment())
         self.assertFalse(path.exists())
         self.assertFalse(self.store.list_probations())
+        self.assertFalse(list(manager.revisions_dir.rglob("candidate_*.json")))
+        path.write_text(SKILL_TEXT + "Human replacement.")
+        manager.apply(episode("delete"), success_assessment())
+        self.assertEqual(path.read_text(), SKILL_TEXT + "Human replacement.")
+        manager.apply(episode("fresh"), success_assessment())
+        self.assertIn("Human replacement.", path.read_text())
+        self.assertEqual(len(self.store.list_probations()), 1)
 
     def test_failed_promotion_commit_compensates_before_retry(self) -> None:
         path = self.workspace.resolve() / "skills/demo-workflow/SKILL.md"
@@ -1185,6 +1192,80 @@ class ProbationEvolutionTests(unittest.TestCase):
         self.assertEqual(self.store.list_probations()[0].status, "probation")
         self.assertEqual(self.store.list_candidates()[0].supporting_episode_ids, [item.episode_id])
 
+    def test_stage_error_retries_without_stale_intent(self) -> None:
+        manager = self.manager(min_successful_episodes=1)
+        item = episode("stage")
+        path = self.workspace / "skills/demo-workflow/SKILL.md"
+        with patch("PhyAgentOS.agent.experience.evolution.atomic_write_bytes", side_effect=OSError):
+            with self.assertRaises(OSError):
+                manager.apply(item, success_assessment())
+        self.assertEqual(path.read_text(), SKILL_TEXT)
+        self.assertFalse(list(manager.revisions_dir.rglob("candidate_*.json")))
+        self.store = ExperienceStore(self.workspace)
+        self.manager(min_successful_episodes=1).apply(item, success_assessment())
+        self.assertEqual(len(self.store.list_probations()), 1)
+
+    def test_link_preflight_before_displacement(self) -> None:
+        manager = self.manager(min_successful_episodes=1)
+        path = self.workspace / "skills/demo-workflow/SKILL.md"
+        with patch.object(Path, "hardlink_to", side_effect=OSError), self.assertRaises(OSError):
+            manager.apply(episode("links"), success_assessment())
+        self.assertEqual(path.read_text(), SKILL_TEXT)
+        self.assertFalse(list(path.parent.glob("*/previous")))
+        self.assertFalse(list(manager.revisions_dir.rglob("candidate_*.json")))
+
+    def test_projection_does_not_hold_ledger_writer(self) -> None:
+        manager = self.manager()
+        self.promote(manager)
+        published = manager._publish_projection
+
+        def check(skill):
+            with sqlite3.connect(self.store.path, timeout=0) as other:
+                other.execute("BEGIN IMMEDIATE")
+                other.rollback()
+            published(skill)
+
+        with patch.object(manager, "_publish_projection", check):
+            manager.write_lesson_projection("demo-workflow")
+        self.assertFalse(self.store.list_events(event_type="lesson_projection_failed"))
+
+    def test_failed_install_restores_original_and_retires_only_own_intent(self) -> None:
+        manager = self.manager(min_successful_episodes=1)
+        path = self.workspace.resolve() / "skills/demo-workflow/SKILL.md"
+        link = Path.hardlink_to
+
+        def deny(dest, source):
+            if dest == path and source.name == "replacement":
+                raise PermissionError
+            return link(dest, source)
+
+        with patch.object(Path, "hardlink_to", deny), self.assertRaises(PermissionError):
+            manager.apply(episode("install"), success_assessment())
+        self.assertEqual(path.read_text(), SKILL_TEXT)
+        self.assertFalse(list(manager.revisions_dir.rglob("candidate_*.json")))
+        manager.apply(episode("install"), success_assessment())
+        self.assertEqual(len(self.store.list_probations()), 1)
+
+    def test_changed_intent_is_preserved_on_failed_install(self) -> None:
+        manager = self.manager(min_successful_episodes=1)
+        path = self.workspace.resolve() / "skills/demo-workflow/SKILL.md"
+        link = Path.hardlink_to
+
+        def change(dest, source):
+            if dest == path and source.name == "replacement":
+                intent, = manager.revisions_dir.rglob("candidate_*.json")
+                intent.write_text('{"attempt":"different"}')
+                raise PermissionError
+            return link(dest, source)
+
+        with patch.object(Path, "hardlink_to", change):
+            manager.apply(episode("install"), success_assessment())
+        manager.apply(episode("other"), success_assessment())
+        intent, = manager.revisions_dir.rglob("candidate_*.json")
+        self.assertEqual(intent.read_text(), '{"attempt":"different"}')
+        self.assertEqual(path.read_text(), SKILL_TEXT)
+        self.assertFalse(self.store.list_probations())
+
     def test_config_defaults_aliases_and_validation(self) -> None:
         config = AgentEvolutionConfig()
         self.assertEqual(config.promotion_mode, "guarded_auto")
@@ -1220,6 +1301,41 @@ class FakeAnalyzer:
 
 
 class ProbationCoordinatorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_directory_in_place_of_projection_still_counts_outcome(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            path = workspace / "skills/demo-workflow/SKILL.md"
+            path.parent.mkdir(parents=True)
+            path.write_text(SKILL_TEXT)
+            co = ExperienceCoordinator(
+                workspace=workspace, analyzer=FakeAnalyzer(), promotion_mode="probation",
+                min_successful_episodes=1, probation_min_successes=1,
+            )
+            co.evolution.apply(episode("first"), success_assessment())
+            projection = path.parent / "references/LESSONS.md"
+            projection.unlink()
+            projection.mkdir()
+            item = episode("next", document=document_sha256(workspace))
+            co.store.create_episode(item, enqueue=True)
+            with (
+                patch.object(co.analyzer, "assess", return_value=success_assessment()),
+                patch.object(co, "_schedule_job") as schedule,
+                patch("asyncio.sleep"),
+            ):
+                await co._process_job("next")
+            schedule.assert_not_called()
+            self.assertEqual(co.calls, 1)
+            self.assertEqual(co.store.job_attempts("next"), 1)
+            self.assertEqual(co.store.get_episode_by_root("next").processing_status, "processed")
+            self.assertEqual(co.store.list_probations()[0].status, "adopted")
+            self.assertTrue(co.store.list_events(event_type="lesson_projection_failed"))
+            projection.rmdir()
+            co.evolution.record_episode_outcome(item)
+            self.assertIn("Status: adopted", projection.read_text())
+            self.assertEqual(len(co.store.list_events(event_type="revision_adopted")), 1)
+            self.assertEqual(len(co.store.list_events(event_type="revision_outcome_recorded")), 1)
+            co.stop()
+
     async def test_apply_ledger_failure_exhausts_only_reflection_retries(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory)

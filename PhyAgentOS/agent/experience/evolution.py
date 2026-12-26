@@ -6,7 +6,8 @@ import hashlib
 import json
 import re
 import tempfile
-from contextlib import ExitStack, nullcontext
+import uuid
+from contextlib import ExitStack, nullcontext, suppress
 from datetime import timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -30,6 +31,7 @@ from PhyAgentOS.agent.experience.contracts import (
 )
 from PhyAgentOS.agent.experience.store import ExperienceStore
 from PhyAgentOS.agent.skills import SkillsLoader
+from PhyAgentOS.skill_runtime.locking import SkillOperationBusyError, SkillOperationLock
 from PhyAgentOS.utils.atomic_file import atomic_write_bytes, atomic_write_text
 
 _MANAGED_START = "<!-- paos:learned-workflow:start -->"
@@ -74,6 +76,10 @@ class SkillEvolutionError(ValueError):
 
 class _PublicationConflictError(SkillEvolutionError):
     """Unresolved intent or an unexpected document. Discard speculative support."""
+
+
+class _WorkspaceConflictError(_PublicationConflictError):
+    """An editor won this publication. Do not replay the losing episode."""
 
 
 class SkillEvolutionManager:
@@ -171,10 +177,23 @@ class SkillEvolutionManager:
                         )
                         if len(candidate.supporting_episode_ids) >= self.min_successful_episodes:
                             self._promote_if_ready(candidate, episode.root_task_id)
-                except _PublicationConflictError:
+                except OSError as exc:
+                    if probation:
+                        self.store.record_event(
+                            "revision_publication_retryable", episode.episode_id,
+                            {
+                                "skill": assessment.skill_candidate.skill_name,
+                                "error": type(exc).__name__,
+                            },
+                        )
+                    raise
+                except _PublicationConflictError as exc:
                     self.store.record_event(
                         "revision_publication_conflict", episode.episode_id,
-                        {"skill": assessment.skill_candidate.skill_name},
+                        {
+                            "skill": assessment.skill_candidate.skill_name,
+                            "workspace_changed": isinstance(exc, _WorkspaceConflictError),
+                        },
                     )
                 if probation:
                     touched_skills.add(assessment.skill_candidate.skill_name)
@@ -446,6 +465,14 @@ class SkillEvolutionManager:
         proposal: SkillWorkflowProposal,
         conflicts: list[str],
     ) -> SkillCandidate:
+        if self.promotion_mode == "probation" and any(
+            event["payload"].get("workspace_changed")
+            and event["payload"]["skill"] == proposal.skill_name
+            for event in self.store.list_events(
+                event_type="revision_publication_conflict", subject_id=episode.episode_id
+            )
+        ):
+            raise _WorkspaceConflictError("discarded conflicting publication")
         self._bind_matching_unbound_lessons(
             proposal.skill_name, proposal.workflow_key
         )
@@ -708,20 +735,16 @@ class SkillEvolutionManager:
             write_info["identity"] = self._identity(
                 candidate, baseline.encode() if baseline is not None else None, write_info
             )
-            atomic_write_text(intent, json.dumps(write_info))
+            write_info["attempt"] = uuid.uuid4().hex
             previous = original.encode() if original is not None else None
-            try:
-                self._replace_if_current(workspace_path, previous, updated.encode())
-            except (OSError, SkillEvolutionError) as exc:
-                raise _PublicationConflictError("conditional publication failed") from exc
+            self._replace_if_current(
+                workspace_path, previous, updated.encode(), publication=(intent, write_info)
+            )
             self.store.rollback_actions.callback(
-                self._undo_publication, workspace_path, updated.encode(), previous, intent
+                self._undo_publication, workspace_path, updated.encode(), previous, intent, write_info
             )
             write_info["installed"] = True
-            try:
-                atomic_write_text(intent, json.dumps(write_info))
-            except OSError as exc:
-                raise _PublicationConflictError("could not confirm publication") from exc
+            atomic_write_text(intent, json.dumps(write_info))
 
         try:
             if self.promotion_mode != "probation":
@@ -757,14 +780,25 @@ class SkillEvolutionManager:
         ]
         return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
+    @staticmethod
+    def _retire_intent(intent: Path, info: dict[str, Any]) -> None:
+        # Called under the ledger writer lock, never on startup or on a recovered intent.
+        stored = json.loads(intent.read_text(encoding="utf-8"))
+        expected = dict(info)
+        expected.pop("installed", None)
+        if stored not in (expected, info):
+            raise _PublicationConflictError("publication intent changed")
+        intent.unlink()
+
     def _undo_publication(
-        self, path: Path, installed: bytes, previous: bytes | None, intent: Path
+        self, path: Path, installed: bytes, previous: bytes | None,
+        intent: Path, info: dict[str, Any],
     ) -> None:
         try:
             self._replace_if_current(path, installed, previous)
         except (OSError, SkillEvolutionError) as exc:
             raise _PublicationConflictError("inspect publication before retrying") from exc
-        intent.unlink()
+        self._retire_intent(intent, info)
 
     def _start_probation(
         self, candidate: SkillCandidate, write_info: dict[str, Any]
@@ -939,32 +973,50 @@ class SkillEvolutionManager:
             candidate.status = "adopted"
             self.store.update_candidate(candidate, event_type="candidate_adopted")
 
-    @staticmethod
-    def _replace_if_current(path: Path, expected: bytes | None, replacement: bytes | None) -> None:
-        """Check the displaced file itself and never replace a concurrent writer's file."""
-        if expected is not None and (path.is_symlink() or path.read_bytes() != expected):
-            raise SkillEvolutionError("workspace changed before replacement")
+    @classmethod
+    def _replace_if_current(
+        cls, path: Path, expected: bytes | None, replacement: bytes | None, *,
+        publication: tuple[Path, dict[str, Any]] | None = None,
+    ) -> None:
+        """Stage and test hard links before displacing any workspace bytes."""
         path.parent.mkdir(parents=True, exist_ok=True)
         directory = Path(tempfile.mkdtemp(prefix=".paos-change-", dir=path.parent))
         saved = directory / "previous"
         staged = directory / "replacement"
+        probe = directory / "probe"
         try:
             if replacement is not None:
                 atomic_write_bytes(staged, replacement)
-            if expected is not None:
-                path.rename(saved)
+            else:
+                staged.touch()
+            probe.hardlink_to(staged)
+            probe.unlink()
+            if publication:
+                intent, info = publication
+                atomic_write_text(intent, json.dumps(info))
             try:
-                if expected is not None and (saved.is_symlink() or saved.read_bytes() != expected):
-                    raise SkillEvolutionError("workspace changed during replacement")
+                if expected is not None:
+                    if path.is_symlink() or path.read_bytes() != expected:
+                        raise SkillEvolutionError("workspace changed before replacement")
+                    path.rename(saved)
+                    if saved.is_symlink() or saved.read_bytes() != expected:
+                        raise SkillEvolutionError("workspace changed during replacement")
                 if replacement is not None:
                     path.hardlink_to(staged)
-            except BaseException:
-                if expected is not None:
-                    # Exclusive even on recovery. Leave previous for inspection if this fails.
-                    path.hardlink_to(saved)
+            except (OSError, SkillEvolutionError) as exc:
+                # No installation succeeded. A failed restore without a competing file
+                # leaves the displaced original and intent for operator inspection.
+                if saved.exists() or saved.is_symlink():
+                    with suppress(FileExistsError):
+                        path.hardlink_to(saved)
+                if publication:
+                    cls._retire_intent(intent, info)
+                    if isinstance(exc, (SkillEvolutionError, FileExistsError, FileNotFoundError)):
+                        raise _WorkspaceConflictError("conditional publication failed") from exc
                 raise
             saved.unlink(missing_ok=True)
         finally:
+            probe.unlink(missing_ok=True)
             staged.unlink(missing_ok=True)
             if not saved.exists() and not saved.is_symlink():
                 directory.rmdir()
@@ -1306,12 +1358,30 @@ class SkillEvolutionManager:
             raise SkillEvolutionError("Skill must contain exactly one PAOS managed block")
 
     def write_lesson_projection(self, skill_name: str) -> None:
-        if self.promotion_mode == "probation":
-            with self.store.projection_writer() as publish:
-                if publish:
-                    self._publish_projection(skill_name)
+        if self.promotion_mode != "probation":
+            self._publish_projection(skill_name)
             return
-        self._publish_projection(skill_name)
+        if self.store.in_transaction:
+            return
+        try:
+            # Mark before trying the lock. A busy writer will reread committed state
+            # after release, including any requests that arrived during its write.
+            root = self.revisions_dir / skill_name
+            root.mkdir(parents=True, exist_ok=True)
+            dirty = root / "projection.pending"
+            dirty.touch()
+            while dirty.exists():
+                with SkillOperationLock(self.revisions_dir, skill_name):
+                    dirty.unlink(missing_ok=True)
+                    self._publish_projection(skill_name)
+        except SkillOperationBusyError:
+            return
+        except Exception as exc:
+            # A review file or its diagnostic must never prevent outcome accounting.
+            with suppress(Exception):
+                self.store.record_event(
+                    "lesson_projection_failed", skill_name, {"error": type(exc).__name__}
+                )
 
     def _publish_projection(self, skill_name: str) -> None:
         lessons = self.store.list_lessons(skill_name=skill_name)

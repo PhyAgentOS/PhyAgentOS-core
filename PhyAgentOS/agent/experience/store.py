@@ -70,15 +70,10 @@ class ExperienceStore:
                 # Closing an uncommitted connection rolls back all nested operations.
                 self._transaction = None
 
-    @contextmanager
-    def projection_writer(self) -> Iterator[bool]:
-        """Skip speculative snapshots and serialize committed reads through publication."""
+    @property
+    def in_transaction(self) -> bool:
         with self._lock:
-            if self._transaction is not None:
-                yield False
-                return
-            with self.transaction():
-                yield True
+            return self._transaction is not None
 
     def _initialize(self) -> None:
         with self._lock, self._connection() as connection:
