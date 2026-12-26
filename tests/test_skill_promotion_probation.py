@@ -23,7 +23,7 @@ from PhyAgentOS.agent.experience.contracts import (
     TaskOutcomeEnvelope,
 )
 from PhyAgentOS.agent.experience.coordinator import ExperienceCoordinator
-from PhyAgentOS.agent.experience.evolution import SkillEvolutionManager
+from PhyAgentOS.agent.experience.evolution import SkillEvolutionError, SkillEvolutionManager
 from PhyAgentOS.agent.experience.store import ExperienceStore
 from PhyAgentOS.agent.skills import SkillsLoader
 from PhyAgentOS.config.schema import AgentEvolutionConfig
@@ -873,6 +873,184 @@ class ProbationEvolutionTests(unittest.TestCase):
         self.assertIn(f"### {open_probation.probation_id}", sidecar)
         self.assertEqual(sidecar.count("### probation_decided_"), 5)
 
+    def test_crlf_archive_is_byte_exact(self) -> None:
+        path = self.workspace / "skills/demo-workflow/SKILL.md"
+        original = SKILL_TEXT.replace("\n", "\r\n").encode()
+        path.write_bytes(original)
+        manager = self.manager(probation_max_failures=1)
+        self.promote(manager)
+        manager.record_episode_outcome(self.probation_episode("bad", verdict="failure"))
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_window_uses_completion_order_after_restart(self) -> None:
+        manager = self.manager(probation_max_failures=2, probation_window_episodes=2)
+        self.promote(manager)
+        late = self.probation_episode("old", verdict="failure")
+        manager.record_episode_outcome(self.probation_episode("middle"))
+        newest = self.probation_episode("new", verdict="failure")
+        self.manager(promotion_mode="guarded_auto").record_episode_outcome(newest)
+        row = self.store.list_probations()[0]
+        self.assertEqual(len(self.store.list_revision_outcomes(row.probation_id)), 1)
+        self.store = ExperienceStore(self.workspace)
+        manager = self.manager()
+        manager.record_episode_outcome(newest)
+        manager.record_episode_outcome(late)
+        row = self.store.list_probations()[0]
+        self.assertEqual(row.status, "probation")
+        self.assertEqual(self.store.revision_outcome_window(row.probation_id, 2), (1, 1, 2))
+
+    def test_drift_during_claim_keeps_new_document(self) -> None:
+        manager = self.manager(probation_max_failures=1)
+        self.promote(manager)
+        path = self.workspace / "skills/demo-workflow/SKILL.md"
+        claim = self.store.claim_probation_transition
+
+        def edit(row, **kwargs):
+            result = claim(row, **kwargs)
+            path.write_bytes(b"human replacement")
+            return result
+
+        with patch.object(self.store, "claim_probation_transition", side_effect=edit):
+            manager.record_episode_outcome(self.probation_episode("bad", verdict="failure"))
+        self.assertEqual(path.read_bytes(), b"human replacement")
+        self.assertEqual(self.store.list_probations()[0].status, "superseded")
+        self.assertFalse(self.store.list_events(event_type="revision_reverted"))
+
+    def test_corrupt_archive_and_duplicate_retry(self) -> None:
+        manager = self.manager(probation_max_failures=1)
+        self.promote(manager)
+        row = self.store.list_probations()[0]
+        archive = manager.revisions_dir / row.skill_name / row.baseline_archive
+        path = self.workspace / "skills/demo-workflow/SKILL.md"
+        live = path.read_bytes()
+        bad = self.probation_episode("bad", verdict="failure")
+        archive.unlink()
+        manager.record_episode_outcome(bad)
+        self.assertEqual(path.read_bytes(), live)
+        archive.write_bytes(b"tampered")
+        manager.record_episode_outcome(bad)
+        self.assertEqual(path.read_bytes(), live)
+        self.assertEqual(len(self.store.list_events(event_type="revision_revert_failed")), 2)
+        archive.write_text(SKILL_TEXT)
+        manager.record_episode_outcome(bad)
+        self.assertEqual(path.read_bytes(), SKILL_TEXT.encode())
+        self.assertEqual(len(self.store.list_events(event_type="revision_outcome_recorded")), 1)
+
+    def test_failed_ledger_write_restores_file_and_rolls_back_claim(self) -> None:
+        manager = self.manager(probation_max_failures=1)
+        self.promote(manager)
+        path = self.workspace / "skills/demo-workflow/SKILL.md"
+        live = path.read_bytes()
+        with patch.object(self.store, "update_candidate", side_effect=sqlite3.OperationalError):
+            with self.assertRaises(sqlite3.OperationalError):
+                manager.record_episode_outcome(self.probation_episode("bad", verdict="failure"))
+        self.assertEqual(path.read_bytes(), live)
+        self.assertEqual(self.store.list_probations()[0].status, "probation")
+        self.assertFalse(self.store.list_events(event_type="revision_reverted"))
+
+    def test_retry_after_insert_does_not_create_another_candidate(self) -> None:
+        manager = self.manager(min_successful_episodes=1)
+        item = episode("retry")
+        with patch.object(self.store, "update_candidate", side_effect=sqlite3.OperationalError):
+            with self.assertRaises(sqlite3.OperationalError):
+                manager.apply(item, success_assessment())
+        self.store = ExperienceStore(self.workspace)
+        manager = self.manager(min_successful_episodes=1)
+        manager.apply(item, success_assessment())
+        manager.apply(item, success_assessment())
+        self.assertEqual([c.status for c in self.store.list_candidates()], ["probation"])
+        self.assertEqual(len(self.store.list_events(event_type="candidate_promoted")), 1)
+
+    def test_older_task_with_identical_digest_is_ignored(self) -> None:
+        old = episode("before")
+        manager = self.manager(probation_min_successes=1)
+        self.promote(manager)
+        old.skill_document_sha256 = document_sha256(self.workspace)
+        manager.record_episode_outcome(old)
+        self.assertEqual(self.store.list_probations()[0].status, "probation")
+
+    def test_lost_claim_does_not_touch_the_workspace(self) -> None:
+        manager = self.manager(probation_max_failures=1)
+        self.promote(manager)
+        before = document_sha256(self.workspace)
+        with patch.object(self.store, "claim_probation_transition", return_value=False):
+            manager.record_episode_outcome(self.probation_episode("bad", verdict="failure"))
+        self.assertEqual(document_sha256(self.workspace), before)
+        self.assertFalse(self.store.list_events(event_type="revision_reverted"))
+        self.assertEqual(self.store.list_probations()[0].status, "probation")
+
+    def test_edit_during_reload_survives_compensation(self) -> None:
+        manager = self.manager(probation_max_failures=1)
+        self.promote(manager)
+        path = self.workspace / "skills/demo-workflow/SKILL.md"
+
+        def replace(*args, **kwargs):
+            path.write_bytes(b"another revision")
+            return None
+
+        with patch.object(SkillsLoader, "resolve_skill", side_effect=replace):
+            manager.record_episode_outcome(self.probation_episode("bad", verdict="failure"))
+        self.assertEqual(path.read_bytes(), b"another revision")
+        self.assertEqual(self.store.list_probations()[0].status, "superseded")
+        self.assertFalse(self.store.list_events(event_type="revision_reverted"))
+
+    def test_retry_after_write_ignores_unrelated_archive(self) -> None:
+        manager = self.manager(min_successful_episodes=1, probation_max_failures=1)
+        item = episode("crash")
+        with patch.object(self.store, "create_probation", side_effect=sqlite3.OperationalError):
+            with self.assertRaises(sqlite3.OperationalError):
+                manager.apply(item, success_assessment())
+        self.assertFalse(self.store.list_probations())
+        (manager.revisions_dir / "demo-workflow/r0-000000000000.md").write_bytes(b"stale")
+        manager.apply(item, success_assessment())
+        manager.record_episode_outcome(self.probation_episode("bad", verdict="failure"))
+        self.assertEqual(document_sha256(self.workspace), sha256_text(SKILL_TEXT))
+
+    def test_failed_release_rolls_back_the_whole_decision(self) -> None:
+        manager = self.manager(probation_max_failures=1)
+        self.promote(manager)
+        before = document_sha256(self.workspace)
+        claim = self.store.claim_probation_transition
+
+        def refuse_release(row, **kwargs):
+            if kwargs.get("expected_status") == "reverted":
+                return False
+            return claim(row, **kwargs)
+
+        with (
+            patch.object(self.store, "claim_probation_transition", side_effect=refuse_release),
+            patch.object(SkillsLoader, "resolve_skill", return_value=None),
+            self.assertRaisesRegex(SkillEvolutionError, "release"),
+        ):
+            manager.record_episode_outcome(self.probation_episode("bad", verdict="failure"))
+        self.assertEqual(document_sha256(self.workspace), before)
+        self.assertEqual(self.store.list_probations()[0].status, "probation")
+        self.assertEqual(self.store.list_candidates()[0].status, "probation")
+        self.assertFalse(self.store.list_events(event_type="revision_reverted"))
+
+    def test_archive_write_error_leaves_revision_intact(self) -> None:
+        manager = self.manager(probation_max_failures=1)
+        self.promote(manager)
+        before = document_sha256(self.workspace)
+        with patch("PhyAgentOS.agent.experience.evolution.atomic_write_bytes", side_effect=OSError):
+            manager.record_episode_outcome(self.probation_episode("bad", verdict="failure"))
+        self.assertEqual(document_sha256(self.workspace), before)
+        self.assertEqual(self.store.list_probations()[0].status, "probation")
+        self.assertEqual(len(self.store.list_events(event_type="revision_revert_failed")), 1)
+
+    def test_window_of_one_and_unreachable_success_threshold(self) -> None:
+        manager = self.manager(
+            probation_window_episodes=1, probation_min_successes=2, probation_max_failures=1
+        )
+        self.promote(manager)
+        for root in ("one", "two"):
+            manager.record_episode_outcome(self.probation_episode(root))
+        self.assertEqual(self.store.list_probations()[0].status, "probation")
+        manager.record_episode_outcome(self.probation_episode("bad", verdict="replan_required"))
+        row = self.store.list_probations()[0]
+        self.assertEqual(row.status, "reverted")
+        self.assertEqual(self.store.revision_outcome_window(row.probation_id, 1), (0, 1, 1))
+
     def test_config_defaults_aliases_and_validation(self) -> None:
         config = AgentEvolutionConfig()
         self.assertEqual(config.promotion_mode, "guarded_auto")
@@ -908,6 +1086,33 @@ class FakeAnalyzer:
 
 
 class ProbationCoordinatorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_apply_ledger_failure_exhausts_only_reflection_retries(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            path = workspace / "skills/demo-workflow/SKILL.md"
+            path.parent.mkdir(parents=True)
+            path.write_text(SKILL_TEXT)
+            coordinator = ExperienceCoordinator(
+                workspace=workspace, analyzer=FakeAnalyzer(), promotion_mode="probation",
+                min_successful_episodes=1,
+            )
+            store = coordinator.store
+            store.create_episode(episode("job"), enqueue=True)
+            with (
+                patch.object(coordinator.analyzer, "assess", return_value=success_assessment()),
+                patch.object(store, "create_probation", side_effect=sqlite3.OperationalError),
+                patch.object(coordinator, "_schedule_job") as schedule,
+                patch("asyncio.sleep"),
+            ):
+                for _ in range(3):
+                    await coordinator._process_job("job")
+            self.assertEqual(schedule.call_count, 2)
+            self.assertEqual(store.job_attempts("job"), 3)
+            self.assertEqual(store.pending_jobs(), [])
+            self.assertEqual(store.get_episode_by_root("job").outcome.final_verdict, "success")
+            self.assertFalse(store.list_probations())
+            coordinator.stop()
+
     async def test_gate_exception_fails_open_and_preserves_task_processing(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory)

@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
+import tempfile
+from contextlib import ExitStack, nullcontext
+from datetime import timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -155,11 +159,13 @@ class SkillEvolutionManager:
                     touched_skills.add(lesson.skill_name)
 
             if assessment.reusable and assessment.skill_candidate is not None:
-                candidate = self._support_candidate(
-                    episode, assessment.skill_candidate, assessment.conflicts
-                )
-                if len(candidate.supporting_episode_ids) >= self.min_successful_episodes:
-                    self._promote_if_ready(candidate)
+                probation = self.promotion_mode == "probation"
+                with self.store.transaction() if probation else nullcontext():
+                    candidate = self._support_candidate(
+                        episode, assessment.skill_candidate, assessment.conflicts
+                    )
+                    if len(candidate.supporting_episode_ids) >= self.min_successful_episodes:
+                        self._promote_if_ready(candidate)
 
         for skill_name in touched_skills:
             self.write_lesson_projection(skill_name)
@@ -440,6 +446,10 @@ class SkillEvolutionManager:
             if item.proposal.skill_name == proposal.skill_name
             and item.proposal.workflow_key == proposal.workflow_key
         ]
+        if self.promotion_mode == "probation":
+            for item in related:
+                if item.probation_id and episode.episode_id in item.supporting_episode_ids:
+                    return item
         collecting = next(
             (item for item in related if item.status in {"collecting", "blocked"}), None
         )
@@ -514,6 +524,8 @@ class SkillEvolutionManager:
             )
 
     def _promote_if_ready(self, candidate: SkillCandidate) -> None:
+        if self.promotion_mode == "probation" and candidate.probation_id:
+            return
         active_blockers = [
             lesson_id
             for lesson_id in candidate.blocked_by_lesson_ids
@@ -589,12 +601,20 @@ class SkillEvolutionManager:
         original: str | None = None
         builtin_baseline: str | None = None
         if workspace_path.exists():
-            original = workspace_path.read_text(encoding="utf-8")
-            base = original
+            original = (
+                workspace_path.read_bytes().decode("utf-8")
+                if self.promotion_mode == "probation"
+                else workspace_path.read_text(encoding="utf-8")
+            )
+            base = original.replace("\r\n", "\n").replace("\r", "\n")
         elif info is not None:
             base = Path(info["path"]).read_text(encoding="utf-8")
             if info["source"] == "builtin":
-                builtin_baseline = base
+                builtin_baseline = (
+                    Path(info["path"]).read_bytes().decode("utf-8")
+                    if self.promotion_mode == "probation"
+                    else base
+                )
                 base = self._force_not_always(base)
         else:
             if proposal.operation != "create":
@@ -608,20 +628,21 @@ class SkillEvolutionManager:
         revision_dir = self.revisions_dir / proposal.skill_name
         baseline_kind = "created"
         baseline_archive: str | None = None
-        if workspace_path.exists():
-            if self.promotion_mode == "probation" and managed in base:
-                # A retry after the workspace write but before the probation row committed
-                # reads the promoted document as base. Re-archiving it would point the
-                # baseline at the promoted text and turn a later revert into a no-op, so
-                # recover the baseline archived by the first attempt.
-                baseline_kind, baseline_archive = self._recover_baseline(
-                    revision_dir, candidate.target_revision, managed
-                )
-            else:
-                baseline_kind = "workspace_revision"
-                digest = hashlib.sha256(base.encode("utf-8")).hexdigest()[:12]
-                baseline_archive = f"r{candidate.target_revision - 1}-{digest}.md"
-                atomic_write_text(revision_dir / baseline_archive, base)
+        intent = revision_dir / f"{candidate.candidate_id}.json"
+        if self.promotion_mode == "probation" and original is not None and intent.exists():
+            pending = json.loads(intent.read_text(encoding="utf-8"))
+            if hashlib.sha256(original.encode()).hexdigest() == pending["document_sha256"]:
+                if info is None or Path(info["path"]).resolve() != workspace_path.resolve():
+                    raise SkillEvolutionError("cannot reload pending workspace revision")
+                self._validate_skill_document(original, proposal.skill_name)
+                return pending
+            if managed in base:
+                raise SkillEvolutionError("workspace changed after promotion")
+        if original is not None:
+            baseline_kind = "workspace_revision"
+            digest = hashlib.sha256(original.encode("utf-8")).hexdigest()[:12]
+            baseline_archive = f"r{candidate.target_revision - 1}-{digest}.md"
+            atomic_write_text(revision_dir / baseline_archive, original)
         elif builtin_baseline is not None:
             digest = hashlib.sha256(builtin_baseline.encode("utf-8")).hexdigest()[:12]
             baseline_kind = "builtin"
@@ -633,6 +654,16 @@ class SkillEvolutionManager:
                 {"skill": proposal.skill_name, "baseline_digest": digest},
             )
 
+        write_info = {
+            "document_sha256": hashlib.sha256(updated.encode("utf-8")).hexdigest(),
+            "baseline_kind": baseline_kind,
+            "baseline_archive": baseline_archive,
+        }
+        if self.promotion_mode == "probation":
+            # Persist the exact baseline before publishing. Revision numbers are
+            # workflow-local, so scanning archives by revision can pick another workflow.
+            atomic_write_text(intent, json.dumps(write_info))
+
         try:
             atomic_write_text(workspace_path, updated)
             loaded = SkillsLoader(self.workspace).resolve_skill(
@@ -642,50 +673,18 @@ class SkillEvolutionManager:
                 raise SkillEvolutionError("promoted Skill cannot be reloaded from workspace")
             self.write_lesson_projection(proposal.skill_name)
         except BaseException:
-            if original is not None:
+            if self.promotion_mode == "probation":
+                if workspace_path.exists() and workspace_path.read_bytes() == updated.encode():
+                    self._replace_if_current(
+                        workspace_path, updated.encode(), original.encode() if original else None
+                    )
+            elif original is not None:
                 atomic_write_text(workspace_path, original)
             else:
                 workspace_path.unlink(missing_ok=True)
             self.store.record_event("revision_rolled_back", candidate.candidate_id)
             raise
-        return {
-            "document_sha256": hashlib.sha256(updated.encode("utf-8")).hexdigest(),
-            "baseline_kind": baseline_kind,
-            "baseline_archive": baseline_archive,
-        }
-
-    @staticmethod
-    def _recover_baseline(
-        revision_dir: Path, target_revision: int, managed: str
-    ) -> tuple[str, str | None]:
-        """Recover the (baseline_kind, baseline_archive) for a retry of a written revision.
-
-        The first attempt archives the true baseline before writing the promoted document,
-        so on retry that archive exists. A workspace archive that already contains this
-        revision's managed block is a polluted re-archive of the promoted text and is
-        excluded. A built-in override recovers its archived built-in baseline; a created
-        Skill has no baseline. Failing to recover a unique baseline blocks promotion rather
-        than risking a no-op revert.
-        """
-        workspace_matches: list[str] = []
-        builtin_matches: list[str] = []
-        if revision_dir.exists():
-            prefix = f"r{target_revision - 1}-"
-            for path in sorted(revision_dir.glob(prefix + "*.md")):
-                if managed not in path.read_text(encoding="utf-8"):
-                    workspace_matches.append(path.name)
-            builtin_matches = [
-                path.name for path in sorted(revision_dir.glob("baseline-builtin-*.md"))
-            ]
-        if len(workspace_matches) == 1:
-            return "workspace_revision", workspace_matches[0]
-        if len(workspace_matches) > 1:
-            raise SkillEvolutionError("cannot recover a unique pre-promotion baseline archive")
-        if len(builtin_matches) == 1:
-            return "builtin", builtin_matches[0]
-        if len(builtin_matches) > 1:
-            raise SkillEvolutionError("cannot recover a unique builtin baseline archive")
-        return "created", None
+        return write_info
 
     def _start_probation(
         self, candidate: SkillCandidate, write_info: dict[str, Any]
@@ -729,6 +728,15 @@ class SkillEvolutionManager:
         primary = episode.primary_skill
         if primary is None:
             return
+        with ExitStack() as recovery:
+            with self.store.transaction():
+                if not self.store.list_probations(skill_name=primary, status="probation"):
+                    return
+                self._record_outcome(episode, primary, recovery)
+            recovery.pop_all()
+        self.write_lesson_projection(primary)
+
+    def _record_outcome(self, episode: TaskEpisode, primary: str, recovery: ExitStack) -> None:
         self._reconcile_probations(primary)
         document_sha256 = episode.skill_document_sha256
         if document_sha256 is None:
@@ -756,24 +764,30 @@ class SkillEvolutionManager:
             kind = "failure"
         else:
             return
-        recorded = self.store.record_revision_outcome(
+        completed = outcome.completed_at
+        if completed.tzinfo is None:
+            completed = completed.replace(tzinfo=timezone.utc)
+        if completed < probation.created_at:
+            return
+        self.store.record_revision_outcome(
             RevisionOutcome(
                 probation_id=probation.probation_id,
                 episode_id=episode.episode_id,
                 root_task_id=episode.root_task_id,
                 outcome=kind,
-                recovered=outcome.has_failed_attempt,
+                recovered=outcome.successful and outcome.has_failed_attempt,
+                created_at=completed.astimezone(timezone.utc),
             )
         )
-        if not recorded:
-            return
         successes, failures, _ = self.store.revision_outcome_window(
             probation.probation_id, probation.window_episodes
         )
         if successes >= probation.min_successes:
             self._adopt_revision(probation, successes=successes, failures=failures)
         elif failures >= probation.max_failures:
-            self._revert_revision(probation, successes=successes, failures=failures)
+            self._revert_revision(
+                probation, successes=successes, failures=failures, recovery=recovery
+            )
 
     def _reconcile_probations(self, skill_name: str) -> None:
         """Close probations whose promoted document is no longer the live workspace text."""
@@ -792,10 +806,11 @@ class SkillEvolutionManager:
             )
             probation.status = "superseded"
             probation.decided_at = utc_now()
-            self.store.update_probation(
-                probation,
-                event_type="revision_probation_superseded",
-                payload={"skill": skill_name, "reason": reason},
+            if not self.store.claim_probation_transition(probation):
+                continue
+            self.store.record_event(
+                "revision_probation_superseded", probation.probation_id,
+                {"skill": skill_name, "reason": reason},
             )
             candidate = self.store.get_candidate(probation.candidate_id)
             if candidate is not None and candidate.status == "probation":
@@ -826,66 +841,96 @@ class SkillEvolutionManager:
         if candidate is not None:
             candidate.status = "adopted"
             self.store.update_candidate(candidate, event_type="candidate_adopted")
-        self.write_lesson_projection(probation.skill_name)
+
+    @staticmethod
+    def _replace_if_current(path: Path, expected: bytes | None, replacement: bytes | None) -> None:
+        """Check the displaced file itself and never replace a concurrent writer's file."""
+        if expected is not None and (path.is_symlink() or path.read_bytes() != expected):
+            raise SkillEvolutionError("workspace changed before replacement")
+        with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+            saved = Path(directory) / "previous"
+            staged = Path(directory) / "replacement"
+            if replacement is not None:
+                atomic_write_bytes(staged, replacement)
+            if expected is not None:
+                path.rename(saved)
+            try:
+                if expected is not None and (saved.is_symlink() or saved.read_bytes() != expected):
+                    raise SkillEvolutionError("workspace changed during rollback")
+                if replacement is not None:
+                    path.hardlink_to(staged)
+            except BaseException:
+                if expected is not None and not path.exists():
+                    saved.rename(path)
+                raise
 
     def _revert_revision(
-        self, probation: RevisionProbation, *, successes: int, failures: int
+        self, probation: RevisionProbation, *, successes: int, failures: int, recovery: ExitStack
     ) -> None:
-        """Restore the archived pre-promotion baseline and keep statistics for reflection."""
+        """Keep the conditional decision private until reload and ledger commit succeed."""
         skill_name = probation.skill_name
         workspace_path = self.workspace / "skills" / skill_name / "SKILL.md"
         revision_dir = self.revisions_dir / skill_name
-        # Claim the decision before touching the filesystem so two processes sharing a
-        # workspace cannot both revert; the loser performs no side effects.
         probation.status = "reverted"
         probation.decided_at = utc_now()
         if not self.store.claim_probation_transition(probation):
             return
-        current: bytes | None = None
+        baseline: bytes | None = None
         restored_digest: str | None = None
+        undo = ExitStack()
         try:
-            if workspace_path.exists():
-                current = workspace_path.read_bytes()
-                digest = hashlib.sha256(current).hexdigest()[:12]
-                atomic_write_bytes(
-                    revision_dir / f"r{probation.target_revision}-{digest}.md", current
-                )
-            if probation.baseline_kind == "workspace_revision":
-                if not probation.baseline_archive:
+            current = workspace_path.read_bytes()
+            digest = hashlib.sha256(current).hexdigest()
+            if digest != probation.document_sha256:
+                raise SkillEvolutionError("workspace changed before rollback")
+            if probation.baseline_kind != "created":
+                archive = probation.baseline_archive
+                if not archive or Path(archive).name != archive:
                     raise SkillEvolutionError("probation baseline archive is missing")
-                baseline = (revision_dir / probation.baseline_archive).read_bytes()
-                atomic_write_bytes(workspace_path, baseline)
-                loaded = SkillsLoader(self.workspace).resolve_skill(
-                    skill_name, require_available=False
-                )
-                if loaded is None or Path(loaded["path"]).resolve() != workspace_path.resolve():
+                archived = (revision_dir / archive).read_bytes()
+                checksum = hashlib.sha256(archived).hexdigest()
+                if not archive.endswith(f"-{checksum[:12]}.md"):
+                    raise SkillEvolutionError("probation baseline archive changed")
+                if probation.baseline_kind == "workspace_revision":
+                    baseline = archived
+                    restored_digest = checksum
+            atomic_write_bytes(
+                revision_dir / f"r{probation.target_revision}-{digest[:12]}.md", current
+            )
+            self._replace_if_current(workspace_path, current, baseline)
+            undo.callback(self._replace_if_current, workspace_path, baseline, current)
+            loaded = SkillsLoader(self.workspace).resolve_skill(skill_name, require_available=False)
+            if baseline is not None:
+                if (
+                    loaded is None
+                    or Path(loaded["path"]).resolve() != workspace_path.resolve()
+                    or workspace_path.read_bytes() != baseline
+                ):
                     raise SkillEvolutionError("reverted Skill cannot be reloaded from workspace")
-                restored_digest = hashlib.sha256(baseline).hexdigest()
-            else:
-                workspace_path.unlink(missing_ok=True)
-                loaded = SkillsLoader(self.workspace).resolve_skill(
-                    skill_name, require_available=False
-                )
-                if probation.baseline_kind == "builtin":
-                    if loaded is None or loaded["source"] != "builtin":
-                        raise SkillEvolutionError(
-                            "reverted Skill cannot be reloaded from the builtin baseline"
-                        )
-                elif loaded is not None and loaded["source"] == "workspace":
-                    raise SkillEvolutionError("reverted Skill still resolves from workspace")
-        except BaseException:
-            if current is not None:
-                atomic_write_bytes(workspace_path, current)
-            else:
-                workspace_path.unlink(missing_ok=True)
+            elif workspace_path.exists() or (loaded and loaded["source"] == "workspace"):
+                raise SkillEvolutionError("reverted Skill still resolves from workspace")
+            elif probation.baseline_kind == "builtin" and (
+                not loaded or loaded["source"] != "builtin"
+                or Path(loaded["path"]).read_bytes() != archived
+            ):
+                raise SkillEvolutionError("builtin baseline changed or unavailable")
+        except Exception:
+            try:
+                undo.close()
+            except (OSError, SkillEvolutionError):
+                # A concurrent edit must survive even if it happened during reload.
+                if not workspace_path.exists() or workspace_path.read_bytes() == baseline:
+                    raise
+            probation.status = "probation"
+            probation.decided_at = None
+            if not self.store.claim_probation_transition(probation, expected_status="reverted"):
+                raise SkillEvolutionError("could not release rollback claim")
             self.store.record_event(
                 "revision_revert_failed", probation.probation_id, {"skill": skill_name}
             )
-            # The restore failed, so release the claim and keep the probation open.
-            probation.status = "probation"
-            probation.decided_at = None
-            self.store.claim_probation_transition(probation, expected_status="reverted")
+            self._reconcile_probations(skill_name)
             return
+        recovery.callback(undo.close)
         self.store.record_event(
             "revision_reverted",
             probation.probation_id,
@@ -902,7 +947,6 @@ class SkillEvolutionManager:
         if candidate is not None:
             candidate.status = "reverted"
             self.store.update_candidate(candidate, event_type="candidate_reverted")
-        self.write_lesson_projection(skill_name)
 
     @staticmethod
     def _new_skill_base(proposal: SkillWorkflowProposal) -> str:

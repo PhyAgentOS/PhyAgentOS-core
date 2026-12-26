@@ -27,6 +27,7 @@ class ExperienceStore:
         root.mkdir(parents=True, exist_ok=True)
         self.path = root / "experience.sqlite3"
         self._lock = threading.RLock()
+        self._transaction: sqlite3.Connection | None = None
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
@@ -37,11 +38,31 @@ class ExperienceStore:
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
+        # All callers hold the store lock, including nested projection reads.
+        if self._transaction is not None:
+            yield self._transaction
+            return
         connection = self._connect()
         try:
             yield connection
         finally:
             connection.close()
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Serialize probation writers across processes and commit only at the outer edge."""
+        with self._lock, self._connection() as connection:
+            if self._transaction is not None:
+                yield connection
+                return
+            connection.execute("BEGIN IMMEDIATE")
+            self._transaction = connection
+            try:
+                yield connection
+                connection.commit()
+            finally:
+                # Closing an uncommitted connection rolls back all nested operations.
+                self._transaction = None
 
     def _initialize(self) -> None:
         with self._lock, self._connection() as connection:
@@ -385,13 +406,11 @@ class ExperienceStore:
     def update_lesson(
         self, lesson_id: str, mutate: Callable[[ScopedLesson], None], *, event_type: str
     ) -> ScopedLesson | None:
-        with self._lock, self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self.transaction() as connection:
             row = connection.execute(
                 "SELECT record_json FROM scoped_lessons WHERE lesson_id = ?", (lesson_id,)
             ).fetchone()
             if row is None:
-                connection.rollback()
                 return None
             lesson = ScopedLesson.model_validate_json(row["record_json"])
             mutate(lesson)
@@ -410,7 +429,6 @@ class ExperienceStore:
                 ),
             )
             self._event(connection, event_type, lesson_id, {})
-            connection.commit()
         return lesson
 
     def list_lessons(
@@ -609,8 +627,7 @@ class ExperienceStore:
 
     def update_cluster(self, cluster: LessonCluster, *, event_type: str) -> None:
         cluster.updated_at = utc_now()
-        with self._lock, self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self.transaction() as connection:
             connection.execute(
                 "UPDATE lesson_clusters SET skill_name = ?, workflow_key = ?, "
                 "pattern_key = ?, status = ?, record_json = ?, updated_at = ? "
@@ -626,7 +643,6 @@ class ExperienceStore:
                 ),
             )
             self._event(connection, event_type, cluster.cluster_id, {})
-            connection.commit()
 
     def enqueue_cluster_job(self, cluster_id: str) -> None:
         now = utc_now().isoformat()
@@ -692,8 +708,7 @@ class ExperienceStore:
             connection.commit()
 
     def upsert_candidate(self, candidate: SkillCandidate) -> SkillCandidate:
-        with self._lock, self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self.transaction() as connection:
             row = connection.execute(
                 "SELECT record_json FROM skill_candidates WHERE candidate_id = ?",
                 (candidate.candidate_id,),
@@ -742,13 +757,11 @@ class ExperienceStore:
                 candidate.candidate_id,
                 {"support_count": len(candidate.supporting_episode_ids)},
             )
-            connection.commit()
         return candidate
 
     def update_candidate(self, candidate: SkillCandidate, *, event_type: str) -> None:
         candidate.updated_at = utc_now()
-        with self._lock, self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self.transaction() as connection:
             connection.execute(
                 "UPDATE skill_candidates SET status = ?, record_json = ?, updated_at = ? "
                 "WHERE candidate_id = ?",
@@ -760,7 +773,6 @@ class ExperienceStore:
                 ),
             )
             self._event(connection, event_type, candidate.candidate_id, {})
-            connection.commit()
 
     def list_candidates(self, *, active_only: bool = False) -> list[SkillCandidate]:
         where = " WHERE status IN ('collecting', 'blocked')" if active_only else ""
@@ -785,8 +797,7 @@ class ExperienceStore:
         crash must reuse an existing row rather than raise IntegrityError or reset a
         probation that another path already decided.
         """
-        with self._lock, self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self.transaction() as connection:
             inserted = (
                 connection.execute(
                     "INSERT OR IGNORE INTO revision_probations "
@@ -821,7 +832,6 @@ class ExperienceStore:
                 "SELECT record_json FROM revision_probations WHERE probation_id = ?",
                 (probation.probation_id,),
             ).fetchone()
-            connection.commit()
         return RevisionProbation.model_validate_json(row["record_json"])
 
     def get_probation(self, probation_id: str) -> RevisionProbation | None:
@@ -850,29 +860,6 @@ class ExperienceStore:
             ).fetchall()
         return [RevisionProbation.model_validate_json(row["record_json"]) for row in rows]
 
-    def update_probation(
-        self,
-        probation: RevisionProbation,
-        *,
-        event_type: str,
-        payload: dict[str, Any] | None = None,
-    ) -> None:
-        probation.updated_at = utc_now()
-        with self._lock, self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            connection.execute(
-                "UPDATE revision_probations SET status = ?, record_json = ?, updated_at = ? "
-                "WHERE probation_id = ?",
-                (
-                    probation.status,
-                    probation.model_dump_json(),
-                    probation.updated_at.isoformat(),
-                    probation.probation_id,
-                ),
-            )
-            self._event(connection, event_type, probation.probation_id, payload or {})
-            connection.commit()
-
     def claim_probation_transition(
         self, probation: RevisionProbation, *, expected_status: str = "probation"
     ) -> bool:
@@ -883,8 +870,7 @@ class ExperienceStore:
         No audit event is written here — the caller records it after the transition succeeds.
         """
         probation.updated_at = utc_now()
-        with self._lock, self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self.transaction() as connection:
             rowcount = connection.execute(
                 "UPDATE revision_probations SET status = ?, record_json = ?, updated_at = ? "
                 "WHERE probation_id = ? AND status = ?",
@@ -896,13 +882,16 @@ class ExperienceStore:
                     expected_status,
                 ),
             ).rowcount
-            connection.commit()
         return rowcount > 0
 
     def record_revision_outcome(self, outcome: RevisionOutcome) -> bool:
         """Persist one attributed outcome; each root task counts at most once."""
-        with self._lock, self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self.transaction() as connection:
+            if not connection.execute(
+                "SELECT 1 FROM revision_probations WHERE probation_id = ? AND status = 'probation'",
+                (outcome.probation_id,),
+            ).fetchone():
+                return False
             inserted = connection.execute(
                 "INSERT OR IGNORE INTO revision_outcomes "
                 "(probation_id, root_task_id, episode_id, outcome, recovered, "
@@ -928,7 +917,6 @@ class ExperienceStore:
                         "recovered": outcome.recovered,
                     },
                 )
-            connection.commit()
         return inserted
 
     def revision_outcome_window(
@@ -957,9 +945,8 @@ class ExperienceStore:
     def record_event(
         self, event_type: str, subject_id: str, payload: dict[str, Any] | None = None
     ) -> None:
-        with self._lock, self._connection() as connection:
+        with self.transaction() as connection:
             self._event(connection, event_type, subject_id, payload or {})
-            connection.commit()
 
     def list_events(
         self, *, event_type: str | None = None, subject_id: str | None = None
