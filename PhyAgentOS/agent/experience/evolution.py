@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 import yaml
+from loguru import logger
 
 from PhyAgentOS.agent.experience.contracts import (
     ExperienceAssessment,
@@ -743,6 +744,7 @@ class SkillEvolutionManager:
             self.store.rollback_actions.callback(
                 self._undo_publication, workspace_path, updated.encode(), previous, intent, write_info
             )
+            self._check_intent(intent, write_info)
             write_info["installed"] = True
             atomic_write_text(intent, json.dumps(write_info))
 
@@ -781,13 +783,17 @@ class SkillEvolutionManager:
         return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
     @staticmethod
-    def _retire_intent(intent: Path, info: dict[str, Any]) -> None:
+    def _check_intent(intent: Path, info: dict[str, Any]) -> None:
         # Called under the ledger writer lock, never on startup or on a recovered intent.
         stored = json.loads(intent.read_text(encoding="utf-8"))
         expected = dict(info)
         expected.pop("installed", None)
         if stored not in (expected, info):
             raise _PublicationConflictError("publication intent changed")
+
+    @classmethod
+    def _retire_intent(cls, intent: Path, info: dict[str, Any]) -> None:
+        cls._check_intent(intent, info)
         intent.unlink()
 
     def _undo_publication(
@@ -984,13 +990,15 @@ class SkillEvolutionManager:
         saved = directory / "previous"
         staged = directory / "replacement"
         probe = directory / "probe"
+        disposable: list[Path] = []
         try:
             if replacement is not None:
                 atomic_write_bytes(staged, replacement)
             else:
                 staged.touch()
+            disposable.append(staged)
             probe.hardlink_to(staged)
-            probe.unlink()
+            disposable.append(probe)
             if publication:
                 intent, info = publication
                 atomic_write_text(intent, json.dumps(info))
@@ -1014,12 +1022,23 @@ class SkillEvolutionManager:
                     if isinstance(exc, (SkillEvolutionError, FileExistsError, FileNotFoundError)):
                         raise _WorkspaceConflictError("conditional publication failed") from exc
                 raise
-            saved.unlink(missing_ok=True)
+            # Only a completed installation/removal makes the original disposable.
+            if expected is not None:
+                disposable.append(saved)
         finally:
-            probe.unlink(missing_ok=True)
-            staged.unlink(missing_ok=True)
-            if not saved.exists() and not saved.is_symlink():
-                directory.rmdir()
+            # Cleanup must neither mask the primary error nor prevent the caller
+            # registering compensation. Leave unknown entries and failed restores.
+            for entry in [*disposable, directory]:
+                try:
+                    if entry == directory:
+                        entry.rmdir()
+                    else:
+                        entry.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning(
+                        "Skill cleanup incomplete: skill={} directory={} entry={} errno={}",
+                        path.parent.name, directory.name, entry.name, exc.errno,
+                    )
 
     def _revert_revision(
         self, probation: RevisionProbation, *, successes: int, failures: int

@@ -1266,6 +1266,82 @@ class ProbationEvolutionTests(unittest.TestCase):
         self.assertEqual(path.read_text(), SKILL_TEXT)
         self.assertFalse(self.store.list_probations())
 
+    def test_extra_files_after_install_do_not_change_publication_or_revert(self) -> None:
+        manager = self.manager(min_successful_episodes=1, probation_max_failures=1)
+        path = self.workspace.resolve() / "skills/demo-workflow/SKILL.md"
+        link = Path.hardlink_to
+        extras = []
+
+        def after_link(dest, source):
+            link(dest, source)
+            if dest == path:
+                extra = source.parent / "sidecar"
+                extra.write_bytes(b"keep")
+                extras.append(extra)
+
+        with patch.object(Path, "hardlink_to", after_link):
+            manager.apply(episode("publish"), success_assessment())
+            row, = self.store.list_probations()
+            self.assertEqual(row.document_sha256, document_sha256(self.workspace))
+            intent = manager.revisions_dir / row.skill_name / f"{row.candidate_id}.json"
+            self.assertTrue(json.loads(intent.read_text())["installed"])
+            item = self.probation_episode("bad", verdict="failure")
+            manager.record_episode_outcome(item)
+        self.store = ExperienceStore(self.workspace)
+        self.manager().record_episode_outcome(item)
+        self.assertEqual([p.read_bytes() for p in extras], [b"keep", b"keep"])
+        self.assertEqual(path.read_bytes(), SKILL_TEXT.encode())
+        self.assertEqual(self.store.get_candidate(row.candidate_id).status, "reverted")
+        self.assertEqual(self.store.get_probation(row.probation_id).status, "reverted")
+        self.assertEqual(len(self.store.list_events(event_type="revision_reverted")), 1)
+        self.assertFalse(self.store.list_events(event_type="revision_revert_failed"))
+        self.assertIn("Status: reverted", (path.parent / "references/LESSONS.md").read_text())
+
+    def test_cleanup_failure_preserves_original_install_error(self) -> None:
+        manager = self.manager(min_successful_episodes=1)
+        path = self.workspace.resolve() / "skills/demo-workflow/SKILL.md"
+        link, unlink = Path.hardlink_to, Path.unlink
+
+        def deny_install(dest, source):
+            if dest == path and source.name == "replacement":
+                raise PermissionError("installation denied")
+            link(dest, source)
+
+        def deny_cleanup(target, **kwargs):
+            if target.name == "replacement":
+                raise OSError("cleanup denied")
+            unlink(target, **kwargs)
+
+        with (
+            patch.object(Path, "hardlink_to", deny_install),
+            patch.object(Path, "unlink", deny_cleanup),
+            self.assertRaisesRegex(PermissionError, "installation denied"),
+        ):
+            manager.apply(episode("publish"), success_assessment())
+        self.assertEqual(path.read_text(), SKILL_TEXT)
+        self.assertFalse(self.store.list_probations())
+
+    def test_intent_changed_after_install_cannot_be_confirmed(self) -> None:
+        manager = self.manager(min_successful_episodes=1)
+        path = self.workspace.resolve() / "skills/demo-workflow/SKILL.md"
+        link = Path.hardlink_to
+
+        def change_attempt(dest, source):
+            link(dest, source)
+            if dest == path and dest.read_bytes() != SKILL_TEXT.encode():
+                intent, = manager.revisions_dir.rglob("candidate_*.json")
+                data = json.loads(intent.read_text())
+                data["attempt"] = "foreign"
+                intent.write_text(json.dumps(data))
+
+        with patch.object(Path, "hardlink_to", change_attempt):
+            manager.apply(episode("publish"), success_assessment())
+        intent, = manager.revisions_dir.rglob("candidate_*.json")
+        self.assertEqual(json.loads(intent.read_text())["attempt"], "foreign")
+        self.assertEqual(path.read_text(), SKILL_TEXT)
+        self.assertFalse(self.store.list_probations())
+        self.assertTrue(self.store.list_events(event_type="revision_publication_conflict"))
+
     def test_config_defaults_aliases_and_validation(self) -> None:
         config = AgentEvolutionConfig()
         self.assertEqual(config.promotion_mode, "guarded_auto")
