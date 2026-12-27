@@ -1,6 +1,6 @@
 <div align="center">
   <img src="docs/imgs/logo_en.png" alt="PhyAgentOS" width="460">
-  <h3>面向具身智能体的 Agentic Orchestration Layer ⟷ Physical Execution Layer 框架</h3>
+  <h3>面向具身智能体的递归自进化系统</h3>
   <p>
     <a href="https://arxiv.org/abs/2607.16636">技术报告</a> ·
     <a href="https://phy-agent-os.net/">官网</a> ·

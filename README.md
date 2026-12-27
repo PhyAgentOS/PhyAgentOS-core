@@ -1,6 +1,6 @@
 <div align="center">
   <img src="docs/imgs/logo_en.png" alt="PhyAgentOS" width="460">
-  <h3>Agentic Orchestration Layer ⟷ Physical Execution Layer for Embodied Agents</h3>
+  <h3>Recursive Self-Improvement Infrastructure for Physical Agents</h3>
   <p>
     <a href="https://arxiv.org/abs/2607.16636">Technical Report</a> ·
     <a href="https://phy-agent-os.net/">Website</a> ·
