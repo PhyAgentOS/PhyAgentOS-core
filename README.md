@@ -1,9 +1,10 @@
 <div align="center">
   <img src="docs/imgs/logo_en.png" alt="PhyAgentOS" width="460">
-  <h3>Agentic Runtime and Physical Execution Framework for Embodied Agents</h3>
+  <h3>Agentic Orchestration Layer ⟷ Physical Execution Layer for Embodied Agents</h3>
   <p>
     <a href="https://arxiv.org/abs/2607.16636">Technical Report</a> ·
     <a href="https://phy-agent-os.net/">Website</a> ·
+    <a href="https://paos-platform-web.dev.x-era.com/#/catalog">Skill Hub</a> ·
     <a href="docs/README.md">Documentation</a> ·
     <a href="https://discord.gg/YJztZ4wUM">Discord</a>
   </p>
@@ -11,12 +12,13 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-4264ce" alt="MIT License"></a>
     <img src="https://img.shields.io/badge/Python-3.11%2B-4264ce?logo=python&amp;logoColor=white" alt="Python 3.11 or newer">
     <img src="https://img.shields.io/badge/Node.js-22.19%2B-4264ce?logo=node.js&amp;logoColor=white" alt="Node.js 22.19 or newer">
-    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v2.0.0-4264ce" alt="Release v2.0.0"></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v2.0.0.pre1-4264ce" alt="Release v2.0.0.pre1"></a>
     <a href="https://github.com/PhyAgentOS/PhyAgentOS-core/stargazers"><img src="https://img.shields.io/github/stars/PhyAgentOS/PhyAgentOS-core?style=flat&amp;color=4264ce" alt="GitHub stars"></a>
   </p>
   <p><a href="README.md">English</a> · <a href="README_zh.md">简体中文</a></p>
   <p>
     <a href="#what">Overview</a> ·
+    <a href="#skill-hub">Skill Hub</a> ·
     <a href="#architecture">Architecture</a> ·
     <a href="#quick-start">Install</a> ·
     <a href="#agent-usage">Built-in Agent</a> ·
@@ -29,73 +31,84 @@
 ---
 
 <a id="what"></a>
-## Overview
+## 1. Overview
 
-PhyAgentOS splits embodied agents into two layers, **Agentic Runtime** and **Physical Execution**. The upper layer handles conversation, planning, and tool scheduling. The lower layer manages robot Skills, Dora processes, and the Forge Tool API.
+PhyAgentOS splits embodied systems into the Agentic Orchestration Layer and the Physical Execution Layer. The upper layer handles instructions, planning, and tool use. The lower layer manages skills, simulation, and robots.
 
-This repository ships the built-in PAOS Agent (Python Host and Node.js/TypeScript Core), the PAOS CLI, the Forge Tool API client, and the Skill Runtime.
+This repository ships the built-in Agent, CLI, and skill runtime management. This is the `v2.0.0.pre1` preview release ahead of `v2.0.0`. The upgraded built-in Agent enables local coding and image verification by default, driving the Physical Execution Layer directly with a general-purpose VLM without RSI or task-specific tuning, outperforming the legacy Agent and external plugin hosts by 13–20 percentage points with fewer steps and zero external timeouts in matched zero-tuning LIBERO-Spatial comparisons.
 
 > [!NOTE]
-> Concrete robot Skills, Nodes, model weights, and simulation assets are distributed separately.
+> Concrete robot Skills, Nodes, model weights, and simulation assets are distributed separately and can be browsed in [Skill Hub](https://paos-platform-web.dev.x-era.com/#/catalog).
 
-| Layer | Capabilities |
-| --- | --- |
-| **Agentic Runtime** | Connects to OpenAI-compatible endpoints (DeepSeek, OpenAI, OpenRouter, custom URLs) and built-in model providers, with `models.json` and a local `fake` test mode. Supports streaming, reasoning levels, persistent sessions, restart recovery, and context compaction. |
-| **Tools & approval** | The Host bridges Skill tools, Forge tools, the `image` tool, and built-in coding tools (`--coding-tools`, enabled by default). Installing or starting/stopping Skills and launching Actions or Sessions require interactive terminal approval and are denied in non-interactive mode; local coding tools (`bash`, `edit`, `write`, etc.) run without per-call approval prompts. |
-| **Physical Execution** | Installs Skill Bundles from a Resource Registry, static index, or local archive, and verifies and installs locked Forge Node archives against the SHA-256 digest in the Skill lock. |
-| **Runtime & API** | Only one explicitly started Skill profile owns the Dora dataflow, and its manifest is the sole source of the Gateway URL. Discovery, context, Query, Action, and Session share one HTTP contract with explicit invocation IDs. |
+<a id="skill-hub"></a>
+## 2. Skill Hub
+
+In PhyAgentOS, Skills work like apps on the OS. They can be built independently, composed as needed, and updated over time. We maintain this ecosystem in [Skill Hub](https://paos-platform-web.dev.x-era.com/#/catalog), covering reasoning and planning, simulation and data collection, model training and evaluation, control and tool use (such as RUA, ReKep, VLA, VWA, hybrid approaches, and classical MPC/PID), and real-world applications. Feedback from real robots feeds back into refining simulation environments, supporting real-to-sim-to-real transfer.
+
+![Skill Hub workflow diagram](docs/imgs/skill-hub-flow_en.svg)
+
+Published Skills from Skill Hub can be searched and installed directly from the CLI, such as these simulation benchmark environments:
+
+```bash
+# Search Skills in Skill Hub
+paos skill search libero
+
+# Install published simulation benchmark Skills by version
+paos skill install libero --version 0.3.9-ubuntu20.1
+paos skill install robotwin-benchmark --version 0.3.1
+paos skill install calvin-benchmark --version 0.2.4
+```
 
 <a id="architecture"></a>
-## Architecture
+## 3. Architecture
 
 ![PhyAgentOS architecture diagram](docs/imgs/architecture_en.svg)
 
 | Module | Layer | Role |
 | --- | --- | --- |
-| `PhyAgentOS/agent_host` | Agentic Runtime | Python Host handling conversation binding, tool policy, human approval, Skill/Forge tool bridging, the `image` tool, and task records. |
-| `PhyAgentOS/agent_core` | Agentic Runtime | Node.js/TS Core worker handling JSONL stdio messaging, session persistence and compaction, retries, optional coding tools, and MCP, codemode, and tool-search extensions loaded from `~/.PhyAgentOS/agent/`. |
-| `PhyAgentOS/agent_model` | Agentic Runtime | TypeScript model configuration and provider protocols. |
-| `PhyAgentOS/forge` | Physical Execution | Async `ForgeToolClient` and task-bound Query, Action, and Session operations. |
-| `PhyAgentOS/skill_runtime` | Physical Execution | Manifest v2 parsing, archive validation, Registry download cache, Skill and Node installation, and Dora lifecycle management. |
-| `PhyAgentOS/cli` · `interfaces/tui` | CLI & TUI | `paos agent`, `paos setup`, `paos skill`, and `paos forge-node` commands plus the terminal chat interface. |
+| `PhyAgentOS/agent_host` | Agentic Orchestration Layer | Conversation binding, tool policy, human approval, Skill/Forge bridging, `image` tool, and task records |
+| `PhyAgentOS/agent_core` | Agentic Orchestration Layer | Node.js/TS worker handling JSONL messaging, session compaction, retries, and `~/.PhyAgentOS/agent/` extensions |
+| `PhyAgentOS/agent_model` | Agentic Orchestration Layer | Model configuration and multi-provider protocol adaptation |
+| `PhyAgentOS/forge` | Physical Execution Layer | Async `ForgeToolClient` and task-bound Query / Action / Session operations |
+| `PhyAgentOS/skill_runtime` | Physical Execution Layer | Manifest parsing, archive validation, Registry cache, Skill/Node installation, and Dora lifecycle |
+| `PhyAgentOS/cli` · `interfaces/tui` | CLI & TUI | `paos agent`, `paos setup`, `paos skill`, and `paos forge-node` commands plus the terminal UI |
 
 <a id="quick-start"></a>
-## Install and configure
+## 4. Install and configure
 
-Prerequisites:
-- Python 3.11 or 3.12 and Git.
-- Node.js >= 22.19.0 (verified on Node 24). Running `paos agent` requires `node` on `PATH`, and building from source also requires `npm`. If you only use `paos skill` or `paos forge-node`, Node.js is not required.
-- Dora CLI v0.4.1 (`dora-message` v0.7.0), required only when starting a managed profile with `paos skill start`.
+### 4.1 Prerequisites
+
+- Python 3.11 or 3.12 and Git
+- Node.js >= 22.19.0 (verified on Node 24). Running `paos agent` requires `node`, and building from source requires `npm`. Using only `paos skill` or `paos forge-node` does not require Node.js
+- Dora CLI v0.4.1 (`dora-message` v0.7.0), required only when starting a managed profile with `paos skill start`
+
+### 4.2 Install from source
 
 ```bash
 git clone https://github.com/PhyAgentOS/PhyAgentOS-core.git
 cd PhyAgentOS-core
 python -m venv .venv
-source .venv/bin/activate
-bash scripts/build_agent_core.sh  # builds the Agent Core worker, requires Node.js >= 22.19.0 and npm
+source .venv/bin/activate          # Windows PowerShell: .venv\Scripts\Activate.ps1
+
+# Build the Agent Core worker and install in editable mode
+bash scripts/build_agent_core.sh
 python -m pip install -e .
 ```
 
-On Windows PowerShell, replace the activation command with `.venv\Scripts\Activate.ps1`.
+The wheel already bundles the built Agent worker and runtime assets. See [Agent Core](PhyAgentOS/agent_core/README.md) and [Agent Model](PhyAgentOS/agent_model/README.md) for source build details and the JSONL wire protocol.
 
-The wheel already bundles the built Agent worker and runtime assets. For source build details and the wire protocol, see [Agent Core](PhyAgentOS/agent_core/README.md) and [Agent Model](PhyAgentOS/agent_model/README.md).
+### 4.3 Configure models and Skill Hub
 
-### Configure a model
+The first time you run `paos agent` interactively without credentials, a setup wizard opens automatically. You can rerun `paos setup` anytime. Presets cover DeepSeek, OpenAI, OpenRouter, and custom OpenAI-compatible endpoints, saved to `agentHost.model` in `~/.PhyAgentOS/config.json`.
 
-The first time you run `paos agent` interactively without credentials, a setup wizard opens automatically. You can rerun `paos setup` anytime.
+Three authentication modes are supported:
+- `key`: stores the API key in `~/.PhyAgentOS/agent/auth.json` (mode `0600`)
+- `env`: reads an environment variable already exported in your shell
+- `none`: custom endpoints without authentication only
 
-- Presets cover DeepSeek, OpenAI, OpenRouter, and custom OpenAI-compatible endpoints.
-- Three authentication modes are supported.
-  - `key` stores the API key in `~/.PhyAgentOS/agent/auth.json` with mode `0600`.
-  - `env` reads an environment variable that is already exported in your shell.
-  - `none` is available for custom endpoints without authentication.
-- Selected model settings are written to `agentHost.model` in `~/.PhyAgentOS/config.json`.
+Non-interactive runs such as `paos agent -m` never prompt and exit with an error if credentials are missing.
 
-`paos agent -m` never prompts and exits with an error if credentials are missing. Run `paos setup` or set the environment variable before calling it from scripts.
-
-### Configure the Resource Registry
-
-Point `resourceRegistry.url` in `~/.PhyAgentOS/config.json` at your target Registry, or set an environment variable for one shell:
+Point `resourceRegistry.url` in `~/.PhyAgentOS/config.json` to the Resource Registry backing Skill Hub, or override it temporarily with `PAOS_RESOURCE_REGISTRY_URL`:
 
 ```bash
 export PAOS_RESOURCE_REGISTRY_URL=https://paos-resource-platform.dev.x-era.com
@@ -121,49 +134,57 @@ Example config (keys accept both camelCase and snake_case, and legacy top-level 
 ```
 
 <a id="agent-usage"></a>
-## Built-in Agent
+## 5. Built-in Agent
 
 ```bash
-# Interactive chat
+# Interactive chat and conversation resume
 paos agent
-
-# Resume an existing conversation
 paos agent -c <conversation-id>
 
-# Single-shot run (non-interactive, requires credentials)
+# Single-shot non-interactive run (requires configured credentials)
 paos agent -m "List installed Skills and tell me which capabilities are ready"
 
-# Override model settings (local coding tools are enabled by default)
+# Override model and reasoning parameters for one run
 paos agent --provider openai-compatible --model <model-id> --base-url <url> --api-key-env <ENV_NAME>
 paos agent --model-input text,image --thinking-level medium
-paos agent --no-coding-tools  # disable local coding tools when not wanted
+paos agent --no-coding-tools
 ```
 
-Use `/compact [instructions]` to compact context and `/cancel` to cancel this conversation’s task.
-`/exit`, `/quit` and Ctrl+C request cleanup. Use `/pause` to leave the task running and resume with
-`paos agent -c <conversation-id>`. For an interrupted benchmark, see [ordered cleanup and recovery](docs/forge/README.md#8-host-task-model).
+Other common flags include `--context-window`, `--reserve-tokens`, `--keep-recent-tokens`, `--reasoning/--no-reasoning`, and `--system-prompt`. For local testing without a real model, add `--provider fake --fake-response "..."`.
 
-Other common flags include `--context-window`, `--reserve-tokens`, `--keep-recent-tokens`, `--reasoning/--no-reasoning`, and `--system-prompt`. For local testing without a real model, pass `--provider fake --fake-response "..."`.
+In-session slash commands:
 
-Tool and approval rules:
-- For Skill management, `forge_skill_list`, `search`, `inspect`, `read`, `doctor`, and `forge_runtime_status`, `logs` are read-only. `forge_skill_install`, `forge_runtime_start`, and `forge_runtime_stop` require terminal approval.
-- Forge tools are exposed only while a Skill runtime is active, covering read-only queries and task-bound `forge_tool_*` and `forge_task_*` operations. Starting an Action or Session requires terminal approval.
-- The built-in `image` tool loads local images for vision models. Local coding tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`) are enabled by default (config `agentHost.codingTools`, `--no-coding-tools` to disable) and run without per-call approval prompts; every call is written to the Host local audit file.
-- Non-interactive runs such as `paos agent -m` have no approval prompt, so any operation requiring approval is denied.
+| Command | Action |
+| --- | --- |
+| `/compact [instructions]` | Manually compact conversation context |
+| `/cancel` | Cancel the task bound to this conversation |
+| `/pause` | Leave the task running and exit to resume later via `paos agent -c <conversation-id>` |
+| `/exit` · `/quit` · Ctrl+C | Request cleanup and exit (see [cleanup and recovery](docs/forge/README.md#8-host-task-model)) |
 
-Conversations and extensions live under `~/.PhyAgentOS/agent/` (`auth.json`, `conversations/`, `sessions/`), where you can also place `models.json`, `mcp.json`, `skills/`, `extensions/`, and `prompts/`.
+Tool access and approval rules:
+
+| Tool group | Read-only | Terminal approval required |
+| --- | --- | --- |
+| Skill management | `forge_skill_list`, `search`, `inspect`, `read`, `doctor`, `forge_runtime_status`, `logs` | `forge_skill_install`, `forge_runtime_start`, `forge_runtime_stop` |
+| Forge calls (active runtime only) | Read-only queries and status checks | Starting an Action or Session |
+
+For local tools, `image` passes local images to vision models, and coding tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`) are enabled by default without per-call prompts and logged to the local audit file (`--no-coding-tools` to disable). Non-interactive runs such as `paos agent -m` have no approval prompt, so any operation requiring approval is denied. Conversations and extensions live under `~/.PhyAgentOS/agent/` (`auth.json`, `conversations/`, `sessions/`), where you can also place `models.json`, `mcp.json`, `skills/`, `extensions/`, and `prompts/`.
 
 <a id="skill-usage"></a>
-## Manage Skills and Forge Nodes
+## 6. Manage Skills and Forge Nodes
+
+`paos skill` manages the Physical Execution Layer directly without starting the Agent or requiring Node.js:
 
 ```bash
+# Search, install, and maintain Skills
 paos skill search <skill-name>
-paos skill install <skill-name>        # add --yes / -y to skip confirmation
+paos skill install <skill-name>                # add --yes / -y to skip confirmation
 paos skill update <skill-name>
 paos skill inspect <skill-name>
 paos skill list
 paos skill remove <skill-name>
 
+# Start, inspect, and stop a managed profile
 paos skill start <skill-name> --profile <profile>
 paos skill status <skill-name>
 paos skill logs <skill-name>
@@ -185,36 +206,36 @@ paos forge-node install <skill-name> <node-id> --archive /path/to/<node>.tar.gz
 paos forge-node verify <skill-name> <node-id>
 ```
 
-`paos skill start` checks the Dora CLI, starts local Dora services when needed, launches the selected profile, and waits until Gateway `/tools` and every required Tool context are ready. The active Skill manifest is the only source of the Gateway URL. Once running, `paos agent` picks up its tools automatically. Use `paos skill status` or `logs` to inspect the runtime and `paos skill stop` to shut it down.
+`paos skill start` checks the Dora CLI, starts local Dora services when needed, and waits until Gateway `/tools` and every required Tool context are ready. The active Skill manifest is the sole source of the Gateway URL, and `paos agent` picks up its tools automatically once running.
 
 <a id="quickstart-examples"></a>
-## Examples
+## 7. Examples
 
 | Platform | Coverage | Guide |
 | --- | --- | --- |
 | Piper MuJoCo simulation | Dora and Skill setup, joint/Cartesian control, and shutdown recovery | [MuJoCo Quickstart](docs/quickstart-mujoco.md) |
 | Piper robot arm | Skill installation, CAN setup, hardware startup, and tool checks | [Piper quickstart (Chinese)](example/quickstart/piper-quickstart.md) |
-| LIBERO-10 benchmark | Skill/Node installation, π0.5 weights, model config, and a 50-episode run | [LIBERO quickstart (Chinese)](example/quickstart/libero-quickstart.md) |
+| LIBERO-10 benchmark | Skill/Node installation, π0.5 weights, and a 50-episode run | [LIBERO quickstart (Chinese)](example/quickstart/libero-quickstart.md) |
 | Begin from simulation | Install an upstream Skill, create a derived profile, and run a recorder Node | [Beginner simulation](example/beginner-simulation/README.md) |
 
 <a id="documentation"></a>
-## Documentation
+## 8. Documentation
 
 | Topic | Entry |
 | --- | --- |
 | Agent Core build and protocol | [Agent Core](PhyAgentOS/agent_core/README.md) · [Agent Model](PhyAgentOS/agent_model/README.md) |
 | Downloads, configuration, and recovery | [FAQ](docs/FAQ.md) |
 | `paos` CLI usage | [User manual](docs/en/02-user-manual.md) |
-| Build a Skill or connect a robot (Physical Execution) | [Physical Execution guide (formerly TrackB)](docs/user_development_guide/track_b/README.md) |
-| Physical Execution API contract | [Forge Tool API](docs/forge/README.md) |
-| Adapt robot-control-sim to another arm | [Piper X demo](docs/user_development_guide/PIPER_X_DEMO.md) |
+| Skill development and robot integration (Physical Execution Layer) | [Physical Execution guide (formerly TrackB)](docs/user_development_guide/track_b/README.md) |
+| Physical Execution Layer API specification | [Forge Tool API](docs/forge/README.md) |
+| Replace the arm in robot-control-sim | [Piper X demo](docs/user_development_guide/PIPER_X_DEMO.md) |
 | Core development and tests | [Core developer manual](docs/en/03-developer-manual.md) |
 | Benchmark results and evaluation context | [Benchmark docs](docs/benchmarks.md) |
 | Full documentation index | [Documentation index](docs/README.md) |
 
-## Contributing
+## 9. Contributing
 
-Pull requests are welcome across both **Agentic Runtime** (`agent_host`, `agent_core`, `agent_model`, TUI) and **Physical Execution** (Forge Tool API, Dora Nodes, Skill packaging, and robot or simulator integration). See the [contribution guide](CONTRIBUTING.md) for local workflows, source review, and maintainer-managed resource registration.
+Pull requests are welcome across both the Agentic Orchestration Layer (`agent_host`, `agent_core`, `agent_model`, TUI) and the Physical Execution Layer (Forge Tool API, Dora Nodes, Skill packaging, and robot or simulator integration). See the [contribution guide](CONTRIBUTING.md) for local workflows, review guidelines, and resource registration.
 
 <details>
 <summary>Development checks</summary>
@@ -235,7 +256,7 @@ cd PhyAgentOS && npm test
 
 [Discord](https://discord.gg/YJztZ4wUM) · [X](https://x.com/phyagentos) · [Bilibili](https://space.bilibili.com/3546880296355920) · [LinkedIn](https://www.linkedin.com/in/phyagent-os-252372401/) · [Xiaohongshu](https://www.xiaohongshu.com/user/profile/673d83e3000000001c01a183)
 
-## Citation and acknowledgements
+## 10. Citation and acknowledgements
 
 If PhyAgentOS helps your research, please cite our [technical report](https://arxiv.org/abs/2607.16636).
 
