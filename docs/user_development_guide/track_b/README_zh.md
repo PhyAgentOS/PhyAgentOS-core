@@ -31,7 +31,7 @@ Forge 提供公共消息、接口和节点实现基础；Dora 承载进程与数
 ```mermaid
 flowchart TB
     U["用户 / Agent / 应用"]
-    CORE["PhyAgentOS Core：工作流、AgentTask、验证"]
+    CORE["PhyAgentOS Core：Skill Runtime 与 Tool API"]
     SKILL["Skill Bundle：SKILL.md、manifest、profiles、资产、Node locks"]
     LIFE["Skill Runtime Manager：安装环境、启动、健康检查、停止"]
     STORE["Registry / 制品存储"]

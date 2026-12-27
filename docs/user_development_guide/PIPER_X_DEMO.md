@@ -32,7 +32,7 @@ pinned to `680fa925cd00db7e2628563d2edc5540963045de`; do not rename an ordinary 
 The catalog's Forge 2.x / Dora 1.x source is a different baseline and must not be mixed into this deployment.
 
 Development order: pin upstream/locks, prepare model, create a profile, validate FK/servo behavior,
-package/install, validate both native Actions, optionally validate AgentTask, stop resources,
+package/install, validate both native Actions, optionally verify through a host task, stop resources,
 then register/publish the derived Skill. The first eight stages produce a locally runnable package;
 publication still follows the destination platform's process.
 
@@ -243,11 +243,12 @@ Raw Gateway `phase=completed` means terminal, while success additionally require
 `data.result.status=succeeded`. Do not wait for nonexistent `phase=succeeded`.
 After a timeout, request cancellation and stop the run. Unknown is neither pending nor success and is not automatically resent.
 
-This developer diagnostic does not create AgentTask or an independent model verdict.
-To test the complete Agent workflow, configure your model Provider and explicitly select this Skill via
-`paos agent`, requesting one fixture joint/EEF goal. The Agent activates the primary Skill, creates/binds
-AgentTask, executes, finalizes and checks the persisted verdict. If execution succeeds but verdict is empty,
-report both separately; verifier failure must not trigger another motion.
+This developer diagnostic does not create a host task or a semantic verdict.
+To test the complete path, start this Skill and request one fixture joint or EEF goal through your
+Forge agent host. The host reads Tool context, invokes the Action, reconciles the invocation, and
+owns any task-level verification. The core only reports execution facts: a successful execution with
+an empty or inconclusive host verdict must be reported separately, and a verifier failure must not
+trigger another motion.
 
 ## 7. Troubleshooting order
 

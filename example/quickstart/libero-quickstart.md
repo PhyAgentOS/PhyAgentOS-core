@@ -4,7 +4,7 @@
 
 本文包含两条路线，前 5 步共用，之后按需选择：
 
-- **pi05（纯策略）**：动作全部由 π0.5 产生，agent 只做调度与汇报；
+- **pi05（纯策略）**：动作全部由 π0.5 产生，Agent 宿主只做调度与汇报；
 - **gpt6_pi05（GPT-6 监督）**：动作仍由 π0.5 产生，GPT-6 只在检查点决定放行多少步 / 改写偏置 / 给 eef 目标 / 停止。
 
 ## 0. 安装并配置 PAOS
@@ -13,11 +13,11 @@
 
 [打开官方 Quickstart](../../README_zh.md#quick-start)
 
-**完成标准：PAOS 环境安装完成，能够通过 paos agent 进行对话。**
+**完成标准：PAOS 环境安装完成，`paos skill` 与 `paos forge-node` 命令可用。**
 
 ### Core 与评测版本
 
-Core v1.2.0 提供按 profile 选择工具、传递 `PAOS_SKILL_PROFILE` 和使用 `openai_responses` 模型服务的能力。在 Python 3.11 或 3.12 虚拟环境中安装发行版，然后查看 Core 和 Dora 版本。
+Core v1.2.0 提供按 profile 选择工具、传递 `PAOS_SKILL_PROFILE` 和启动命名 Dora profile 的能力。在 Python 3.11 或 3.12 虚拟环境中安装发行版，然后查看 Core 和 Dora 版本。
 
 ```bash
 python -m pip install "PhyAgentOS-ai==1.2.0"
@@ -133,56 +133,17 @@ python ~/.PhyAgentOS/skills/libero/scripts/download_pi05.py \
 （0.3.4 起写为 `${PI05_MODEL_DIR}` / `${PI05_TOKENIZER_DIR}`，由 `dataflow.yaml` 的节点 env
 转发）。启动钩子校验通过、但 dora 日志里策略节点报找不到权重目录时，先查这一处。
 
-## 5. 配置 LLM API
+## 5. 配置 Agent 宿主的模型
 
-`paos agent` 本身是一个 LLM 循环，没有可用的 API key 会直接停在
-`Error: No API key configured. Set one in ~/.PhyAgentOS/config.json under providers section`。
-paos 只从 `~/.PhyAgentOS/config.json` 读，不在别处找。不要在录屏里贴 key，用隐藏输入写入：
+`paos` 只管理 Skill、Node 与 Runtime，不再保存模型 Provider 或 API key。模型、endpoint、
+采样参数与 token 预算由 Forge Agent 宿主负责配置；例如 Pi 插件使用 Pi 的模型配置或
+`--model` 参数。不要把密钥写进 Skill manifest、事件日志或本仓库。
 
-```bash
-python - <<'PY'
-import json, getpass
-from pathlib import Path
-
-key = getpass.getpass("Paste API key (输入不回显): ").strip()
-
-cfg = {
-    "agents": {
-        "defaults": {
-            "provider": "custom",
-            "model": "deepseek-flash",
-            "max_tokens": 8192,
-            "temperature": 1.0,
-            "maxToolIterations": 400
-        }
-    },
-    "providers": {
-        "custom": {
-            "apiKey": key,
-            "apiBase": "https://newapi.x-era.com/v1"
-        }
-    }
-}
-
-path = Path.home() / ".PhyAgentOS" / "config.json"
-path.parent.mkdir(parents=True, exist_ok=True)
-path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
-path.chmod(0o600)
-print("wrote", path)
-PY
-```
-
-**检查结果：** 打印出 `wrote /…/.PhyAgentOS/config.json`。接着确认能通：
-
-```bash
-paos agent -m "你好"
-```
-
-**注意：** 这里选哪个模型只影响 agent 的调度质量，不影响 π0.5 的动作，也不影响成功率；
-想省额度就用 `custom` + `deepseek-flash`。要用 GPT-6 做监督模型，把 provider 换成
-`openai_responses`、model 换成 `gpt-6-astra-phyagentos`（两种键名都接受）。该模型只挂在
-专有分组的通道上：普通分组的 key 只能看到 `gpt-6-astra`，直接配 `gpt-6-astra-phyagentos`
-会拿到 `503 model_not_found`——先用 `apiBase + /models` 列表确认这把 key 能看到哪个 id 再填。
+选择哪个宿主模型只影响调度与决策质量，不影响 π0.5 的动作，也不影响仿真成功率。要用
+GPT-6 做监督模型，需要在宿主中配置对应 endpoint 与模型 ID，例如
+`gpt-6-astra-phyagentos`。该模型只挂在专有分组的通道上：普通分组的 key 只能看到
+`gpt-6-astra`，直接配 `gpt-6-astra-phyagentos` 会拿到 `503 model_not_found`——先用
+`apiBase + /models` 列表确认这把 key 能看到哪个 id 再填。
 
 ## 6. gpt6_pi05 路线的额外准备
 
@@ -304,7 +265,7 @@ ready：
 
 **注意（gpt6_pi05）：** 第一个 episode 里常见一次 `C2 reason=policy_starved`——π0.5 还在把
 权重装进显存，10 秒内一个动作都没吐出来，bridge 就把 episode 停住并开了检查点。这是正常
-的，agent 答一次 `student` 就继续；不想让它出现在正式记录里，先照 §8.2 热身一集。
+的，宿主答一次 `student` 就继续；不想让它出现在正式记录里，先照 §8.2 热身一集。
 
 ## 8. 跑 libero_10 测评
 
@@ -317,17 +278,19 @@ find ~/.PhyAgentOS/forge_runtime/environments -name 'libero_10_*.json' -newermt 
 **检查结果：** 路径形如
 `.../environments/libero/<profile>/<hash>/launch/profiles/<profile>/results/libero_10_<时间戳>_gateway-<id>.json`。
 
-### 8.1 pi05：用 agent 驱动测评
+### 8.1 pi05：用 Agent 宿主驱动测评
 
-```bash
-paos agent -m '用 libero skill 的 pi05 profile 跑 libero_10 测评：先 libero.policy 开 Session 并确认 running；
+在 Forge Agent 宿主中发送：
+
+```text
+用 libero skill 的 pi05 profile 跑 libero_10 测评：先 libero.policy 开 Session 并确认 running；
 再 libero.benchmark.describe 读实时能力表；然后 libero.benchmark.run，
 参数 task_ids=[0,1,2,3,4,5,6,7,8,9]，init_state_ids=[0,1,2,3,4]，num_runs=1，max_steps=520，seed=0。
 跑到终态后读 benchmark 自己的结果文件，报告每个 task 的成功率、总成功率、每集 termination 和 num_steps，
-最后停掉 policy Session。' --session cli:pi05-libero10
+最后停掉 policy Session。
 ```
 
-**检查结果：** agent 报告 `success_rate`、成功/总集数，以及每个 episode 的 task id /
+**检查结果：** 宿主报告 `success_rate`、成功/总集数，以及每个 episode 的 task id /
 init id / success / termination / num_steps。
 
 **注意：** 这是 50 集（10 任务 × 5 初始状态），A100 上实测约 40–60 分钟。先用单集冒烟
@@ -336,42 +299,43 @@ init id / success / termination / num_steps。
 ### 8.2 gpt6_pi05：监督式测评
 
 监督入口只能是 `set_mode(mode=stop)`：先送 `policy`/`student` 再起批次就是非监督基线，
-一个检查点都不会开，agent 永远等不到要它决策的地方——这个差别是静默的。
+一个检查点都不会开，宿主永远等不到要它决策的地方——这个差别是静默的。
 
 **先热身一集。** π0.5 是懒加载，首集几乎必然出现一次 `C2 reason=policy_starved`。正式跑
 之前空跑一集让策略把权重读进显存，这一集的结果丢掉：
 
-```bash
-paos agent -m '用 libero skill 的 gpt6_pi05 profile 热身：先 vla.set_mode(mode=stop)，
+```text
+用 libero skill 的 gpt6_pi05 profile 热身：先 vla.set_mode(mode=stop)，
 再起 vlm_vla.benchmark.run（suite=libero_10、task_ids=[0]、init_state_ids=[0]、num_runs=1、
 max_steps=60、seed=0），C0 直接 vla.decide(mode=student) 放行，然后 vla.set_mode(mode=student)
-把这一集交回策略，等它结束就停掉 Session。这一集只看链路，不看成绩。' --session cli:gpt6pi05-warmup
+把这一集交回策略，等它结束就停掉 Session。这一集只看链路，不看成绩。
 ```
 
-**正式批次：每个 task 单独一次调用。** `maxToolIterations` 是一次 agent 调用的工具调用
-上限（默认 400），一集连带轮询和决策约 20–40 次工具调用，把 50 集塞进一次调用中途一定
-被截断。正确口径是 10 次调用、每次 5 集：
+**正式批次：每个 task 单独一次调用。** 单次宿主调用的工具轮数通常有上限，一集连带轮询和
+决策约 20–40 次工具调用；把 50 集塞进一次调用容易被截断。正确口径是 10 次调用、每次 5 集。
+把下面的 `$t` 替换为 0–9 后，每个 task 各发起一次宿主请求：
 
-```bash
-for t in 0 1 2 3 4 5 6 7 8 9; do
-  paos agent -m "用 libero skill 的 gpt6_pi05 profile 跑 libero_10 的 task $t 的 5 个初始状态：
-  先 vlm_vla.benchmark.describe 确认 suite 是 libero_10；vla.set_mode(mode=stop) 后起 vlm_vla.benchmark.run，
-  参数 suite=libero_10、task_ids=[$t]、init_state_ids=[0,1,2,3,4]、num_runs=1、max_steps=800、seed=0；
-  每个检查点按 SKILL.md 附录 A §4.4 来：先 vla.get_status，需要看图时 vision.get_frame（max_age_ms=60000），
-  每集最多 4 次决策、每段不超过 15 步，预算用完后立刻 vla.set_mode(mode=student) 交回剩余，
-  永远不要让 episode 停在未回答的检查点上；少轮询，每集都等到终态再进下一集；
-  批次结束后报告每集的 task/init/success/termination/num_steps 和总成功率，最后停掉 Session。
-  判定只看 results/libero_10_*.json。" --session "cli:gpt6pi05-t${t}"
-done
+```text
+用 libero skill 的 gpt6_pi05 profile 跑 libero_10 的 task $t 的 5 个初始状态：
+先 vlm_vla.benchmark.describe 确认 suite 是 libero_10；vla.set_mode(mode=stop) 后起 vlm_vla.benchmark.run，
+参数 suite=libero_10、task_ids=[$t]、init_state_ids=[0,1,2,3,4]、num_runs=1、max_steps=800、seed=0；
+每个检查点按 SKILL.md 附录 A §4.4 来：先 vla.get_status，需要看图时 vision.get_frame（max_age_ms=60000），
+每集最多 4 次决策、每段不超过 15 步，预算用完后立刻 vla.set_mode(mode=student) 交回剩余，
+永远不要让 episode 停在未回答的检查点上；少轮询，每集都等到终态再进下一集；
+批次结束后报告每集的 task/init/success/termination/num_steps 和总成功率，最后停掉 Session。
+判定只看 results/libero_10_*.json。
 ```
 
 **注意：** `max_steps` 用 **800**。这是 libero_10 的历史基线口径（π0.5 在 libero_10 上
 50 集 0.92 的那一批就是 800 步）；用 520 会把本来能做完的长程任务判成 `timed_out`，
 成功率不能拿去和基线比。
 
-**注意：** `maxToolIterations` 建议抬到 1000。400 跑一个 task 的 5 集勉强够，但 agent
-轮询多一点就会被截断；真被截断了也不用重跑，去 `results/libero_10_*.json` 回收已经跑完
-的集数。
+**注意：** 若宿主限制了单次调用的工具轮数，可提高该上限；万一被截断也不用重跑，去
+`results/libero_10_*.json` 回收已经跑完的集数。
+
+**注意：** 单集是随机样本，不是成绩。π0.5 每次推理会重新采样动作，同一
+(task, init, seed) 跑两次结果可能不同；bridge 自报的步数和 benchmark 记的 `num_steps`
+也不一致（两套计步口径），别当故障。
 
 **注意：** 单集是随机样本，不是成绩。π0.5 每次推理会重新采样动作，同一
 (task, init, seed) 跑两次结果可能不同；bridge 自报的步数和 benchmark 记的 `num_steps`

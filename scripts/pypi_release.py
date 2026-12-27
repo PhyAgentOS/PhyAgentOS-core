@@ -24,8 +24,9 @@ REPOSITORY = "PhyAgentOS/PhyAgentOS-core"
 
 
 def version_for(tag):
-    if not re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", tag):
-        raise ValueError("Only stable vMAJOR.MINOR.PATCH tags are supported")
+    number = r"(?:0|[1-9][0-9]*)"
+    if not re.fullmatch(rf"v{number}\.{number}\.{number}(?:\.post{number})?", tag):
+        raise ValueError("Expected vMAJOR.MINOR.PATCH with an optional .postN suffix")
     return tag[1:]
 
 

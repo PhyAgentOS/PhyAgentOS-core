@@ -2,40 +2,35 @@
 
 > Version: 1.2.0 · [中文](DOCKER_zh.md)
 
-PhyAgentOS ships with a Docker-based quick deployment that requires no manual Python / Node.js setup. Together with the [`scripts/install.sh`](../../scripts/install.sh) one-click script, you can build, initialize, and run in under a minute.
+The repository ships a Docker image for the `paos` Forge/Skill CLI. Use it to install and inspect
+Skills, manage Nodes, and run the same commands as a host installation.
 
 > Image base: `ghcr.io/astral-sh/uv:python3.12-bookworm-slim` (CPU, a few hundred MB)
 
 ---
 
-## 📦 What's in the Image
+## What's in the image
 
 | Component | Description |
-|:-----|:-----|
-| Python 3.12 runtime | All `pyproject.toml` deps installed via `uv` |
-| `paos` CLI | Registered as the entrypoint (`ENTRYPOINT`) |
-| Node.js 20 | Strictly builds the WhatsApp bridge from locked npm dependencies |
+|:----------|:------------|
+| Python 3.12 runtime | All `pyproject.toml` dependencies installed via `uv` |
+| `paos` CLI | Registered as the entrypoint |
 | Config directory | `/root/.PhyAgentOS` (persisted to the host via a volume mount) |
-| Default service | Interactive CLI (`paos agent`); switchable to a long-running gateway |
+| Default command | `paos --help` |
 
-The image does **not** include Dora CLI, concrete Forge Skills or nodes, GPU / CUDA, Isaac Sim,
-BEHAVIOR-1K, or other robot Runtime dependencies. The stock image runs the general Agent and its
-message-bus gateway; it does not provide a managed Forge Skill Runtime. Run that Runtime from a
-host-native PhyAgentOS installation following the
+The image does **not** include Dora CLI, concrete Forge Skills or Nodes, GPU / CUDA, Isaac Sim,
+BEHAVIOR-1K, or other robot Runtime dependencies. `paos skill start` is therefore not supported in
+the stock image. Run a managed Runtime from a host-native installation following the
 [user manual](../en/02-user-manual.md#dora-cli-for-managed-skill-profiles), or build a custom image
 containing Dora CLI v0.4.1 with `dora-message` v0.7.0 and every prerequisite of the selected Skill
-profile. Installing Dora only on the host does not make it visible inside the stock container.
-
-> **About the gateway port**: `paos gateway` is a message-bus service (Agent + channels + Cron + Heartbeat + Forge orchestration) that makes **outbound connections only** (LLM providers, Telegram/DingTalk, etc.) and does **not** bind an inbound port. `gateway.port` in `config.json` is currently shown only in the startup log and is not bound to a socket, so the container needs **no** `-p` port mapping.
+profile.
 
 ---
 
-## ✅ Prerequisites
+## Prerequisites
 
 - **Docker 20.10+** (with the daemon running)
 - Optional: **Docker Compose v2** (if you use `docker-compose.yml`)
-
-Check your environment:
 
 ```bash
 docker --version
@@ -44,156 +39,129 @@ docker info   # confirm the daemon is up
 
 ---
 
-## 🚀 One-click install & run
+## Build and run
 
-> The `./scripts/install.sh` commands below are run from the **repository root**.
-
-Minimal flow, two commands:
+The `./scripts/install.sh` commands below are run from the repository root.
 
 ```bash
-# 1. Build the image + write the default config (first run)
+# Build the image
 ./scripts/install.sh
 
-# 2. Edit the config and add your LLM API key
-#    macOS / Linux:  vi ~/.PhyAgentOS/config.json
-#    Put it under providers.<name>.apiKey
-
-# 3. Enter the interactive CLI
-./scripts/install.sh chat
+# Run any Forge/Skill command
+./scripts/install.sh skill list
+./scripts/install.sh skill search <skill-name>
+./scripts/install.sh forge-node verify <skill-name> <node-id>
 ```
 
 ### Full command list
 
 | Command | Purpose |
-|:-----|:-----|
-| `./scripts/install.sh` | (default) build image + initialize config |
+|:--------|:--------|
+| `./scripts/install.sh` | (default) build the image |
 | `./scripts/install.sh build` | build the image only |
-| `./scripts/install.sh onboard` | write the default config to `~/.PhyAgentOS/config.json` only |
-| `./scripts/install.sh chat` | interactive CLI (default service) |
-| `./scripts/install.sh gateway` | long-running gateway (message bus, outbound only, no inbound port) |
-| `./scripts/install.sh status` | show PhyAgentOS status |
-| `./scripts/install.sh stop` | stop the gateway container |
-| `./scripts/install.sh logs` | tail gateway logs |
+| `./scripts/install.sh skill <args...>` | run a `paos skill` command |
+| `./scripts/install.sh forge-node <args...>` | run a `paos forge-node` command |
+| `./scripts/install.sh shell` | open a shell in the image |
 | `./scripts/install.sh help` | show help |
 
 ---
 
-## ⚙️ Configuration & environment
+## Configuration and environment
 
 ### Data directory
 
-All config, workspace, and session history live on the host under `~/.PhyAgentOS`, injected into the container via a volume mount (`-v`):
+Config, installed Skills, Runtime state, and lifecycle logs live on the host under
+`~/.PhyAgentOS`, injected into the container via a volume mount:
 
 ```
 Host ~/.PhyAgentOS  ⟷  Container /root/.PhyAgentOS
 ```
 
-So **removing the image does not lose data**; re-running the script restores everything.
+Removing the image does not lose data.
 
 ### Configurable environment variables
 
 | Variable | Default | Description |
-|:-----|:-------|:-----|
-| `PAOS_DATA_DIR` | `~/.PhyAgentOS` | Config & workspace directory |
+|:---------|:--------|:------------|
+| `PAOS_DATA_DIR` | `~/.PhyAgentOS` | Config & data directory |
+| `PAOS_IMAGE` | `phyagentos:latest` | Image tag |
+| `PAOS_RESOURCE_REGISTRY_URL` | unset | Overrides `resourceRegistry.url` inside the container |
 
-Example: start the gateway with a custom data directory.
+Example:
 
 ```bash
-PAOS_DATA_DIR=/data/paos ./scripts/install.sh gateway
+PAOS_DATA_DIR=/data/paos ./scripts/install.sh skill list
 ```
 
-### API key configuration
+### Registry configuration
 
-Both the interactive CLI and the gateway need an LLM provider API key. The install script writes a default config template during `onboard`; edit the `providers` section:
-
-```json
-{
-  "providers": {
-    "openrouter": {
-      "apiKey": "YOUR_API_KEY"
-    }
-  }
-}
-```
-
-See `paos provider login` for supported providers and OAuth flows.
+Set `resourceRegistry.url` in `~/.PhyAgentOS/config.json`, or pass
+`PAOS_RESOURCE_REGISTRY_URL` to the container. See the
+[Forge configuration reference](https://github.com/PhyAgentOS/PhyAgentOS-core/blob/main/docs/en/04-forge-configuration-reference.md).
 
 ---
 
-## 🧩 Using Docker Compose
-
-The repo ships a [`docker-compose.yml`](../../docker-compose.yml) for scenarios that need a persistent service.
+## Using Docker Compose
 
 ```bash
-# Start the gateway (background, auto-restart)
-docker compose up -d phyagentos-gateway
+# Show CLI help
+docker compose run --rm phyagentos
 
-# View logs
-docker compose logs -f phyagentos-gateway
-
-# Enter the interactive CLI (separate profile)
-docker compose run --rm phyagentos-cli
+# Run a Skill command
+docker compose run --rm phyagentos skill list
 ```
 
 ---
 
-## 🔧 Using Docker directly (without the script)
+## Using Docker directly
 
-For full manual control (`docker build` must be run from the **repository root**):
+`docker build` must be run from the repository root:
 
 ```bash
-# Build
 docker build -t phyagentos:latest .
 
-# Initialize config (first run)
-docker run --rm -v ~/.PhyAgentOS:/root/.PhyAgentOS phyagentos:latest onboard
-
-# Interactive CLI
-docker run --rm -it -v ~/.PhyAgentOS:/root/.PhyAgentOS phyagentos:latest agent
-
-# Long-running gateway (message bus, outbound only, no port mapping needed)
-docker run -d --name phyagentos-gateway \
-  -v ~/.PhyAgentOS:/root/.PhyAgentOS \
-  phyagentos:latest gateway
+docker run --rm -v ~/.PhyAgentOS:/root/.PhyAgentOS phyagentos:latest --help
+docker run --rm -v ~/.PhyAgentOS:/root/.PhyAgentOS phyagentos:latest skill list
 ```
 
 ---
 
-## ⚠️ Known limitations
+## Known limitations
 
 ### 1. Managed Forge Skill Runtime is not included
 
-The stock image has no Dora CLI or concrete Forge Runtime artifacts. `paos skill start` therefore
-is not supported in this image without an explicitly extended image containing Dora CLI v0.4.1,
-`dora-message` v0.7.0, and the selected Skill's platform dependencies. Agent-only and
-message-channel use does not require Dora.
+The stock image has no Dora CLI or concrete Forge Runtime artifacts. `paos skill start` requires an
+explicitly extended image containing Dora CLI v0.4.1, `dora-message` v0.7.0, and the selected
+Skill's platform dependencies.
 
 ### 2. Container runs as root
 
-To stay consistent with the `~/.PhyAgentOS:/root/.PhyAgentOS` volume-mount convention, the image runs as root by default. For production hardening, consider adding a non-root user and a healthcheck later.
+To stay consistent with the `~/.PhyAgentOS:/root/.PhyAgentOS` volume-mount convention, the image
+runs as root by default. For production hardening, consider adding a non-root user and a
+healthcheck later.
 
 ### 3. No GPU support
 
-This is a CPU image and does not support Isaac Sim / BEHAVIOR-1K or other CUDA-based simulation. For GPU, switch the base image to `nvidia/cuda` and run with `--gpus all`.
+This is a CPU image and does not support Isaac Sim / BEHAVIOR-1K or other CUDA-based simulation.
+For GPU, switch the base image to `nvidia/cuda` and run with `--gpus all`.
 
 ---
 
-## 🧯 Troubleshooting
+## Troubleshooting
 
 | Symptom | Solution |
-|:-----|:---------|
+|:--------|:---------|
 | `docker: command not found` | Install Docker: <https://docs.docker.com/get-docker> |
 | `Cannot connect to the Docker daemon` | Start Docker Desktop or `sudo systemctl start docker` |
 | Build OOM / slow | Increase Docker memory; first build downloads deps, later builds use cache |
-| `paos agent` reports `No API key configured` | Edit `~/.PhyAgentOS/config.json` and set `apiKey` |
-| Gateway exits immediately after start | Usually a missing API key; confirm with `./scripts/install.sh logs` |
-| Gateway container fails to start | `docker rm -f phyagentos-gateway` and retry |
+| Skill cannot reach the Registry | Set `PAOS_RESOURCE_REGISTRY_URL` or `resourceRegistry.url` |
+| `paos skill start` reports missing Dora | Use a host-native installation or extend the image with Dora CLI |
 
 ---
 
-## 📚 Related files
+## Related files
 
 - [`Dockerfile`](../../Dockerfile) — image build definition
 - [`docker-compose.yml`](../../docker-compose.yml) — Compose orchestration
 - [`.dockerignore`](../../.dockerignore) — build-ignore rules
-- [`scripts/install.sh`](../../scripts/install.sh) — one-click install script
+- [`scripts/install.sh`](../../scripts/install.sh) — container helper script

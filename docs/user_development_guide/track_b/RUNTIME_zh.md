@@ -17,7 +17,7 @@
 | Node / Dora 运行环境 | Dora 和各节点进程 | 端口收发、计算循环、设备/模拟器生命周期 |
 
 Tool Runtime 不要求另起一个叫 runtime 的进程；Skill Runtime 也不是一个控制算法。
-Core 任务层的 AgentTask 管理目标、绑定、证据和 verdict，不替代 Gateway/provider 的执行事实。
+宿主任务层管理目标、绑定、证据和 verdict，不替代 Gateway/provider 的执行事实。
 
 ## 2. 理论架构与对象关系
 
@@ -26,7 +26,7 @@ Core 任务层的 AgentTask 管理目标、绑定、证据和 verdict，不替�
 ```mermaid
 flowchart LR
     A["外部 Agent / 应用"]
-    C["Core：Skill 工作流与 AgentTask"]
+    C["Core：Skill Runtime 与 Tool API"]
     subgraph G["Gateway Adapter"]
         API["调用者 API"]
         CAT["逻辑 ToolSpec 目录"]
@@ -130,23 +130,23 @@ Task、Runtime、Gateway 和 provider 的身份不能互相替代；provider 重
 [环境物化](../../../PhyAgentOS/skill_runtime/installer.py)、
 [RuntimeManager](../../../PhyAgentOS/skill_runtime/manager.py)、
 [manifest 与 profile](../../../PhyAgentOS/skill_runtime/manifest.py)、
-[RuntimeState](../../../PhyAgentOS/skill_runtime/state.py)、
-[任务绑定](../../../PhyAgentOS/forge/binding.py)。
+[RuntimeState](../../../PhyAgentOS/skill_runtime/state.py)。
+
+宿主侧任务绑定与验证不在本 Core 内。
 
 ### 运行恢复与进程归属
 
-`paos skill reconcile <name> [--workspace /path/to/workspace]` 通过 Gateway GET
-恢复保留的 Action/Session 引用，也检查已结束任务中的 `unknown` 执行记录。
-恢复会核对冻结的 Runtime 与 Gateway 身份，补录执行事实而不改变任务原有结论；
-只有任务已结束且所有远端执行均确认终态，才释放任务绑定。
-Agent 启动复用相同恢复逻辑；普通 `skill stop` 在检查活跃引用前也会重试恢复。
-Gateway 不可达、身份变更、缺少任务日志或远端状态未知时保留引用，恢复过程不发送控制 POST。
-生命周期锁被占用或 Runtime 状态缺失时同样记为「保留」而不抛错：恢复不得阻断
-Agent 启动，也不得阻断非强制的停止。由 interaction 管理的任务仍由其 supervisor 负责恢复。
+普通 `skill stop` 在检查活跃引用前会重试保留引用的核对，然后确认 Dora flow 已退出。
+Gateway 不可达或身份变更、远端状态未知时保留引用；核对过程不发送控制 POST，且不得
+阻断非强制停止。
 
 停止命令返回后还会确认 Dora flow 已退出。缺少 Dora、查询失败和 JSON 损坏都属于
 无法观测，不能证明执行已结束。`skill stop --force` 会额外对属于该轮 Runtime 的
-Linux 进程执行 TERM/KILL，确认退出后再清理引用，不关闭共享 Dora 服务。
+Linux 进程执行 TERM/KILL，确认退出后再清理引用，不关闭共享 Dora 服务。核对失败会保留
+引用并报告失败。新的 Runtime 世代不能覆盖未决引用或已知存活进程。冷启动时，`start`
+先恢复 coordinator 并严格复查上一 flow，再替换其状态；观测仍失败时保留上一状态。每个
+新世代使用唯一 flow 名，使回滚只针对该次启动。生命周期锁被占用或 Runtime 身份不匹配时
+不会落到另一个写入者。
 验证失败时保留引用并报错；新一轮 Runtime 不能覆盖尚未释放的引用或已知存活进程，
 冷机上 `start` 会先恢复 coordinator，再严格确认旧 flow 已退出，才替换旧状态；
 仍无法观测时保留旧状态并报错。每轮新 flow 使用独立名称，回滚仅操作本次启动。
@@ -321,7 +321,7 @@ Core 的 AgentTask 还会在执行后完成独立验证并保存 verdict；执�
 | 仿真 descriptor / reset 编排 | [sim-control runner](https://github.com/PhyAgentOS/operator-sim-control-policy/blob/85679a4be8953e9071de426c7c0973155121d96f/src/sim_control_policy_node/runner.py) |
 | gripper Tool provider | [gripper_action_policy runner](https://github.com/PhyAgentOS/operator-gripper-action-policy/blob/bb69223497b944dd1a0f6fe9ecb36486168a8cc4/src/gripper_action_policy_node/runner.py) |
 | controller、模拟器和 Viewer | [Node 源码映射](REPOSITORIES_zh.md#3-robot-control-sim-的-node-与源码映射) |
-| Core 的 HTTP client 与 Agent wrapper | [ForgeToolClient](../../../PhyAgentOS/forge/tool_client.py)、[Agent tools](../../../PhyAgentOS/agent/tools/forge_tool_api.py) |
+| Core 的 HTTP client | [ForgeToolClient](../../../PhyAgentOS/forge/tool_client.py) |
 
 上表用于定位实现职责；固定源码快照与历史二进制的构建对应关系仍须由 Release/构建溯源证明。
 修改 Node 后重新发布和更新 Skill locks 的流程见 [Skill 开发手册](SKILL_DEVELOPMENT_zh.md)。

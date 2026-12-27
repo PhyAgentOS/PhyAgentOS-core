@@ -7,7 +7,7 @@
 > 从模型转换到 Skill 组装，跑通关节与末端位姿控制；配合 [Skill 开发手册](user_development_guide/track_b/SKILL_DEVELOPMENT_zh.md)，选择配置修改、新增 profile 或独立 Node 开发。
 
 以 **`robot-control-sim`** 为例，通过关节目标或末端位姿控制仿真 Piper 机械臂。
-请先按[安装与配置](../README_zh.md#quick-start)完成 PAOS 与模型配置。本例使用的预构建仿真 Node 面向 **Linux x86_64**，
+请先按[安装与配置](../README_zh.md#quick-start)完成 PAOS 安装。本例使用的预构建仿真 Node 面向 **Linux x86_64**，
 MuJoCo 和图像查看器需要可用的图形显示或虚拟显示环境。
 
 ## 1. 安装 Dora
@@ -54,7 +54,7 @@ paos skill status robot-control-sim
 
 ## 4. 按关节目标和末端位姿控制
 
-Agent 读取 `sim.get_robot_info` 与实时 Tool context，确认关节、限位、坐标系和单位，
+Agent 宿主读取 `sim.get_robot_info` 与实时 Tool context，确认关节、限位、坐标系和单位，
 再按活动 Skill 的工作流执行。下方绝对目标适用于 `mujoco-piper`（`arm_base` / `tcp`）；
 切换 profile 时应使用对应机器人的坐标系和可达目标。
 
@@ -63,40 +63,37 @@ Agent 读取 `sim.get_robot_info` 与实时 Tool context，确认关节、限位
 | 关节目标 | `sim.set_joint_positions` | 机械臂各关节的绝对位置，单位为弧度 |
 | 末端位姿 | `sim.move_eef` | 以米表示的绝对位置及四元数姿态，由 motion server 求解 IK |
 
-运动演示使用 `verification.mode=off`，按 Tool 执行结果判断完成；语义任务验证与证据策略见 [Core 开发者手册](zh/03-developer-manual.md#7-verification-与-recovery)。
+运动演示按 Tool 执行结果判断完成；admission 不等于完成。
 
-先尝试关节空间请求：
+通过 Forge Agent 宿主发起请求（宿主会经 Forge Tool API 调用 Skill 的 Tool）：
 
-```bash
-paos agent -m "使用 robot-control-sim 的 mujoco-piper。 \
-  检查机器人信息和 Tool context，本次运动演示使用 verification.mode=off。 \
-  通过 sim.set_joint_positions 将 joint1-joint6 移动到 [0.35, 0.55, -0.9, 0.15, 0.25, -0.1] rad， \
-  velocity_scale 和 acceleration_scale 均为 0.2。 \
-  读取动作结果、finalize 任务并简要报告。 \
-  不修改文件、不使用 shell 工具；失败时直接报告。"
+```text
+使用 robot-control-sim 的 mujoco-piper。检查机器人信息和 Tool context。
+通过 sim.set_joint_positions 将 joint1-joint6 移动到 [0.35, 0.55, -0.9, 0.15, 0.25, -0.1] rad，
+velocity_scale 和 acceleration_scale 均为 0.2。读取动作结果并简要报告。
+不修改文件、不使用 shell 工具；失败时直接报告。
 ```
 
 ![输入关节目标命令后的 Piper 仿真运动实录](imgs/quickstart/robot-control-sim-joint-control.gif)
 
 再尝试末端位姿请求：
 
-```bash
-paos agent -m "使用 robot-control-sim 的 mujoco-piper。 \
-  检查 Tool context，本次运动演示使用 verification.mode=off。 \
-  调用 sim.move_eef，将 TCP 移到 arm_base 下的位置 (0.284045, 0.007878, 0.478706) m， \
-  四元数 xyzw 为 (-0.002904, 0.693239, 0.008319, 0.720654)， \
-  position_tolerance_m=0.01、orientation_tolerance_rad=0.05， \
-  velocity_scale 和 acceleration_scale 均为 0.2。 \
-  由 motion server 求解 IK；读取动作结果、finalize 任务并简要报告。 \
-  不修改文件、不使用 shell 工具；失败时直接报告。"
+```text
+使用 robot-control-sim 的 mujoco-piper。检查 Tool context。
+调用 sim.move_eef，将 TCP 移到 arm_base 下的位置 (0.284045, 0.007878, 0.478706) m，
+四元数 xyzw 为 (-0.002904, 0.693239, 0.008319, 0.720654)，
+position_tolerance_m=0.01、orientation_tolerance_rad=0.05，
+velocity_scale 和 acceleration_scale 均为 0.2。
+由 motion server 求解 IK；读取动作结果并简要报告。
+不修改文件、不使用 shell 工具；失败时直接报告。
 ```
 
 ![输入末端位姿命令后的 Piper 仿真运动实录](imgs/quickstart/robot-control-sim-eef-control.gif)
 
 *以上为命令与 MuJoCo 仿真的运行实录，命令画面固定保留以便阅读，并已缩短模型等待停顿。*
 
-也可运行 `paos agent` 进入交互控制。应能在仿真中观察到运动；以返回的执行结果和最终状态为准，
-不把请求已接纳当作动作已完成。
+也可在 Agent 宿主中交互式发起相同的 Tool 调用。应能在仿真中观察到运动；以返回的执行结果
+和最终状态为准，不把请求已接纳当作动作已完成。
 
 ## 5. 停止仿真
 
@@ -106,8 +103,7 @@ paos agent -m "使用 robot-control-sim 的 mujoco-piper。 \
 paos skill stop robot-control-sim
 ```
 
-普通停止会先根据配置的工作区恢复保留的执行引用。
-也可使用 `paos skill reconcile robot-control-sim --workspace /path/to/workspace` 显式重试恢复。
+普通停止会在终止 Runtime 前检查保留的执行引用。
 无法确认终态的动作仍受保护；`--force` 表示明确授权终止 runtime。
 每轮 runtime 使用独立的 Dora flow 名称，可通过 `paos skill status` 查看。
 平台限制见[运行恢复与进程归属](user_development_guide/track_b/RUNTIME_zh.md#运行恢复与进程归属)。

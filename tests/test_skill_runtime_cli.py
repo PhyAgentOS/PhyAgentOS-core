@@ -1,13 +1,19 @@
+import re
 import sys
 from pathlib import Path
 
 import pytest
-from click import unstyle
 from typer.testing import CliRunner
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
-from PhyAgentOS.cli.commands import app  # noqa: E402
+from PhyAgentOS.cli.app import app  # noqa: E402
+
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _plain(text: str) -> str:
+    return _ANSI_ESCAPE.sub("", text)
 
 
 def test_skill_command_exposes_runtime_lifecycle_commands() -> None:
@@ -21,7 +27,6 @@ def test_skill_command_exposes_runtime_lifecycle_commands() -> None:
         "status",
         "logs",
         "stop",
-        "reconcile",
         "search",
         "install",
         "update",
@@ -44,21 +49,4 @@ def test_skill_distribution_commands_accept_static_index(force_color: str | None
     for command in ("search", "install", "update"):
         result = runner.invoke(app, ["skill", command, "--help"])
         assert result.exit_code == 0
-        assert "--index" in unstyle(result.stdout)
-
-
-def test_reconcile_reports_unresolved_references_and_workspace(tmp_path, monkeypatch):
-    from PhyAgentOS.cli import commands
-    from PhyAgentOS.forge.reconciliation import ReconciliationReport
-
-    calls = []
-
-    def reconcile(skill, workspace):
-        calls.append((skill, workspace))
-        return ReconciliationReport(unresolved=["action-one: remote state is unknown"])
-
-    monkeypatch.setattr(commands, "_reconcile_skill_references", reconcile)
-    result = CliRunner().invoke(app, ["skill", "reconcile", "demo", "--workspace", str(tmp_path)])
-    assert result.exit_code == 1
-    assert "remote state is unknown" in result.stdout
-    assert calls == [("demo", tmp_path)]
+        assert "--index" in _plain(result.stdout)

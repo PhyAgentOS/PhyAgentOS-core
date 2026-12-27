@@ -8,7 +8,7 @@
 
 [打开官方 Quickstart](../../README_zh.md#quick-start)
 
-**完成标准：PAOS 环境安装完成，能够通过 paos agent 进行对话。**
+**完成标准：PAOS 环境安装完成，`paos skill` 与 `paos forge-node` 命令可用。**
 
 ## 1. 安装 Skill
 
@@ -104,25 +104,22 @@ paos skill status move-arm-by-ee
 
 **检查结果：** 应看到 State: running、Gateway GET /tools: ready，且 motion.resolve_relative_pose、motion.move_pose、gripper.set_opening 三个 Tool 均为 ready。
 
-## 5. 启动 Agent 对话
+## 5. 通过 Agent 宿主操作机械臂
 
-Skill 处于运行状态时，Agent 才会注入机械臂工具。下面两种方式任选其一。
+Skill 处于运行状态时，Agent 宿主才能通过 Forge Tool API 使用机械臂工具。
 
-### 进入交互模式，可输入“把机械臂抬升 3 厘米”等指令
+### 在 Forge Agent 宿主中发起请求
 
-```bash
-paos agent
+在已配置的 Forge Agent 宿主（例如 Pi 插件）中打开会话，输入：
+
+```text
+把机械臂抬升 3 厘米
 ```
 
-**检查结果：** 进入 Agent 对话；可以继续输入“机械臂前伸 3 厘米”或“把夹爪打开 5 厘米”等请求。
+也可输入“机械臂前伸 3 厘米”或“把夹爪打开 5 厘米”等请求。
 
-### 或者只发送一条消息
-
-```bash
-paos agent -m "把机械臂抬升 3 厘米"
-```
-
-**检查结果：** 发送一条抬升机械臂的请求；这是交互模式的替代方式，无须两条命令都运行。
+**检查结果：** 宿主应读取 Tool context、调用对应的 motion Tool，并返回执行结果。admission
+或 pending 结果不等于动作完成，应继续读取最终结果。
 
 ## 6. 结束并关闭 Skill
 

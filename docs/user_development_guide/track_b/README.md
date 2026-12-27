@@ -31,7 +31,7 @@ For a new driver, algorithm or Tool capability, examine protocols/source before 
 ```mermaid
 flowchart TB
     U["User / Agent / application"]
-    CORE["PhyAgentOS Core: workflows, AgentTask, verification"]
+    CORE["PhyAgentOS Core: Skill Runtime and Tool API"]
     SKILL["Skill Bundle: SKILL.md, manifest, profiles, assets, Node locks"]
     LIFE["Skill Runtime Manager: environments, launch, health checks, stop"]
     STORE["Registry / artifact storage"]

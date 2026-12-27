@@ -1,14 +1,19 @@
-# From a chat to an editable simulation pipeline
+# From a running Skill to an editable simulation pipeline
 
 [English](README.md) | [简体中文](README_zh.md)
 
-Start with the familiar conversational CLI, run a small Piper task in MuJoCo, replace the viewer with an MP4 recorder, then reconnect an edited local copy. No physical robot is required.
+Start with a small Piper task in MuJoCo, replace the viewer with an MP4 recorder, then reconnect an
+edited local copy. No physical robot is required.
 
-**Validation status:** The three native Tool API workflows passed on Linux x86_64. See the [functional report and videos](VALIDATION.md) for results, the initial failure and limits. The model-driven chat walkthrough is not covered by this validation.
+**Validation status:** The three native Tool API workflows passed on Linux x86_64. See the
+[functional report and videos](VALIDATION.md) for results, the initial failure and limits.
+Host-driven natural-language conversation is not covered by this validation.
 
-## 1. Start with a familiar conversation
+## 1. Understand the pieces
 
-Like a coding-agent CLI, `paos agent` accepts goals, shows tool activity and supports follow-up messages. A **Skill** packages workflow instructions, robot tools and a **dataflow** connecting executable **Nodes**. A **profile** selects a concrete configuration.
+A **Skill** packages workflow instructions, robot tools and a **dataflow** connecting executable
+**Nodes**. A **profile** selects a concrete configuration. The `paos` CLI installs and runs the
+Skill; an independent agent host issues the Tool calls.
 
 From the checkout containing this example, use Linux x86_64 and Python 3.11 or 3.12:
 
@@ -16,13 +21,10 @@ From the checkout containing this example, use Linux x86_64 and Python 3.11 or 3
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .
-paos onboard
-paos provider configure openrouter
-paos provider use openrouter --model anthropic/claude-sonnet-4
-paos agent
 ```
 
-Choose your own supported provider/model using the [provider guide](../../docs/en/02-user-manual.md#2-configure-the-model-and-forge); enter credentials in its hidden prompt. Try: “Explain an installed Skill and a running profile. Do not start anything yet.” Exit with Ctrl+D. Chat needs a model connection; the deterministic exercise below does not.
+The deterministic exercise below needs no model connection. To drive the same Tools
+conversationally, use your Forge agent host after the Skill is running.
 
 ## 2. Build the local tutorial Skill and run its viewer profile
 
@@ -52,13 +54,13 @@ paos skill stop robot-control-sim-beginner
 
 The builder keeps the installed upstream bundle untouched and generates the two local comparison profiles. Tool control inputs in both explicitly use queue_size=1000 to mitigate the published profile’s known message drops ([Gateway #13](https://github.com/PhyAgentOS/adapter-forge-gateway/issues/13)). This finite queue is not a fix for every transport/result-lookup race; failures still fail the exercise. The viewer displays the simulated arm. The exercise discovers joints and limits, resets the scene, moves joint1 by 0.2 radians from the initial pose, then resets again. Expected: `"passed": true`, three successful Actions, joint error ≤0.03 rad. HTTP admission is not success.
 
-For a natural-language version, open `paos agent` while the Skill is running and ask: “In the running Piper simulation, inspect robot limits, reset, move joint1 to 0.2 radians with the other initial joint values, then reset. Poll each Action to its final result; report failure and do not automatically replay an uncertain Action.” Keep the functional report as separate evidence; stop the Skill before switching profiles.
+For a natural-language version, keep the Skill running and ask your Forge agent host: “In the running Piper simulation, inspect robot limits, reset, move joint1 to 0.2 radians with the other initial joint values, then reset. Poll each Action to its final result; report failure and do not automatically replay an uncertain Action.” Keep the functional report as separate evidence; stop the Skill before switching profiles.
 
 This example locks robot-control-sim 0.1.2 and its nine [Node artifacts](../robot-control-sim-piper-x/node-locks.json), using [Dora 0.4.1](https://github.com/dora-rs/dora/releases/tag/v0.4.1). Do not mix Forge 2.x / Dora 1.x. Registry `--version` validates the current downloaded entry, not a historical lookup. If the current entry changes, use a retained verified official archive: `paos skill install /absolute/path/robot-control-sim-0.1.2.tar.gz --local`.
 
 ## 3. Swap the viewer for a recorder
 
-The Agent/Tool API → Gateway → motion/control → MuJoCo chain remains unchanged. Only the observer changes from image_viewer to video_recorder, consuming `mujoco/image/angle`. The builder reads the original Skill without changing it and creates `robot-control-sim-beginner`, retaining the viewer profile and adding `mujoco-piper-record`.
+The host/Tool API → Gateway → motion/control → MuJoCo chain remains unchanged. Only the observer changes from image_viewer to video_recorder, consuming `mujoco/image/angle`. The builder reads the original Skill without changing it and creates `robot-control-sim-beginner`, retaining the viewer profile and adding `mujoco-piper-record`.
 
 ```bash
 paos skill start robot-control-sim-beginner --profile mujoco-piper-record

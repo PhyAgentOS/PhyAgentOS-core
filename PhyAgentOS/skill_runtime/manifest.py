@@ -309,8 +309,8 @@ class SkillManifest:
         ``profiles.<name>.required_tools`` overrides the Skill-wide list;
         profiles without the field keep the Skill-wide list. The resolved
         list is both the startup health-check set (``RuntimeManager``) and
-        the AgentTask Skill allowlist (``forge.binding``), so one Skill can
-        expose a different Tool surface per profile.
+        the host Tool allowlist, so one Skill can expose a different Tool
+        surface per profile.
 
         An unknown profile is an error rather than an implicit fallback:
         resolving it to the Skill-wide list would check, and admit, a Tool

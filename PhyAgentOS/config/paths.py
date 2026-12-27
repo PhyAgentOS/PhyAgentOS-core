@@ -18,17 +18,6 @@ def get_data_subdir(name: str) -> Path:
     return ensure_dir(get_data_dir() / name)
 
 
-def get_media_dir(channel: str | None = None) -> Path:
-    """Return the media directory, optionally namespaced per channel."""
-    base = get_data_subdir("media")
-    return ensure_dir(base / channel) if channel else base
-
-
-def get_cron_dir() -> Path:
-    """Return the cron storage directory."""
-    return get_data_subdir("cron")
-
-
 def get_logs_dir() -> Path:
     """Return the logs directory."""
     return get_data_subdir("logs")
@@ -59,22 +48,6 @@ def get_skill_runtime_logs_dir() -> Path:
     return ensure_dir(get_logs_dir() / "skills")
 
 
-def get_workspace_path(workspace: str | None = None) -> Path:
-    """Resolve and ensure the agent workspace path."""
-    path = Path(workspace).expanduser() if workspace else Path.home() / ".PhyAgentOS" / "workspace"
-    return ensure_dir(path)
-
-
-def get_cli_history_path() -> Path:
-    """Return the shared CLI history file path."""
-    return Path.home() / ".PhyAgentOS" / "history" / "cli_history"
-
-
-def get_bridge_install_dir() -> Path:
-    """Return the shared WhatsApp bridge installation directory."""
-    return Path.home() / ".PhyAgentOS" / "bridge"
-
-
-def get_legacy_sessions_dir() -> Path:
-    """Return the legacy global session directory used for migration fallback."""
-    return Path.home() / ".PhyAgentOS" / "sessions"
+def get_agent_conversation_dir() -> Path:
+    """Return the directory containing PAOS agent conversation history."""
+    return ensure_dir(get_data_subdir("agent") / "conversations")

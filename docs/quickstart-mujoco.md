@@ -7,7 +7,7 @@
 > Follow the complete model-to-Skill example for joint and end-effector control. Use the [Skill development manual](user_development_guide/track_b/SKILL_DEVELOPMENT.md) to choose between configuration changes, a new profile and Node development.
 
 Use **`robot-control-sim`** to control a simulated Piper arm through joint targets or
-end-effector poses. Complete [PAOS installation and model configuration](../README.md#quick-start) first.
+end-effector poses. Complete [PAOS installation](../README.md#quick-start) first.
 The prebuilt simulation Nodes used here target **Linux x86_64** and require a working
 graphical display or virtual display for MuJoCo and the image viewer.
 
@@ -55,8 +55,8 @@ fails, inspect `paos skill logs robot-control-sim` before sending a motion reque
 
 ## 4. Control joints and the end effector
 
-The Agent reads `sim.get_robot_info` and live Tool context to determine joints, limits, frames
-and units, then follows the active Skill workflow. The absolute targets below are for
+The agent host reads `sim.get_robot_info` and live Tool context to determine joints, limits,
+frames, and units, then follows the active Skill workflow. The absolute targets below are for
 `mujoco-piper` (`arm_base` / `tcp`); use the selected robot's frames and reachable targets when switching profiles.
 
 | Control mode | Tool | Target |
@@ -64,37 +64,37 @@ and units, then follows the active Skill workflow. The absolute targets below ar
 | Joint targets | `sim.set_joint_positions` | Absolute arm joint positions in radians |
 | End-effector pose | `sim.move_eef` | Absolute position in meters and quaternion orientation; the motion server solves IK |
 
-These motion demos use `verification.mode=off`, so success is derived from Tool execution results. For semantic task verification and evidence policies, see the [Core developer manual](en/03-developer-manual.md#7-verification-and-recovery).
+These motion demos derive success from Tool execution results. Admission is not completion.
 
-Try a joint-space request:
+Send this request through your Forge agent host (the host calls the Skill Tools through the Forge
+Tool API):
 
-```bash
-paos agent -m "Use robot-control-sim (mujoco-piper). Inspect robot info and Tool context. For this \
-  motion demo use verification.mode=off. Move joint1-joint6 to [0.35, 0.55, -0.9, 0.15, \
-  0.25, -0.1] rad via sim.set_joint_positions, with velocity_scale=0.2 and \
-  acceleration_scale=0.2. Read the action result, finalize the task and report briefly. Do \
-  not edit files or use shell tools; report any failure."
+```text
+Use robot-control-sim (mujoco-piper). Inspect robot info and Tool context. Move joint1-joint6 to
+[0.35, 0.55, -0.9, 0.15, 0.25, -0.1] rad via sim.set_joint_positions, with velocity_scale=0.2 and
+acceleration_scale=0.2. Read the action result and report briefly. Do not edit files or use shell
+tools; report any failure.
 ```
 
 ![A joint-target command followed by live Piper motion](imgs/quickstart/robot-control-sim-joint-control.gif)
 
 Then try a Cartesian request:
 
-```bash
-paos agent -m "Use robot-control-sim (mujoco-piper). Inspect Tool context. For this motion demo use \
-  verification.mode=off. Call sim.move_eef for TCP in arm_base: position (0.284045, \
-  0.007878, 0.478706) m, quaternion xyzw (-0.002904, 0.693239, 0.008319, 0.720654), \
-  position_tolerance_m=0.01, orientation_tolerance_rad=0.05, velocity_scale=0.2, \
-  acceleration_scale=0.2. Let the motion server solve IK. Read the action result, finalize \
-  the task and report briefly. Do not edit files or use shell tools; report any failure."
+```text
+Use robot-control-sim (mujoco-piper). Inspect Tool context. Call sim.move_eef for TCP in
+arm_base: position (0.284045, 0.007878, 0.478706) m, quaternion xyzw (-0.002904, 0.693239,
+0.008319, 0.720654), position_tolerance_m=0.01, orientation_tolerance_rad=0.05,
+velocity_scale=0.2, acceleration_scale=0.2. Let the motion server solve IK. Read the action
+result and report briefly. Do not edit files or use shell tools; report any failure.
 ```
 
 ![An end-effector pose command followed by live Piper motion](imgs/quickstart/robot-control-sim-eef-control.gif)
 
 *Live recordings of the command and MuJoCo simulation; the captured command panel is held visible and model-wait pauses are shortened.*
 
-You can also run `paos agent` for interactive control. Motion should be visible in the simulation;
-read the returned execution result and final state rather than treating admission as completion.
+You can also drive the same Tool calls interactively from your agent host. Motion should be visible
+in the simulation; read the returned execution result and final state rather than treating admission
+as completion.
 
 ## 5. Stop the simulation
 
@@ -104,8 +104,7 @@ After the motion task has finished:
 paos skill stop robot-control-sim
 ```
 
-Normal stop first reconciles retained execution references in the configured workspace.
-Use `paos skill reconcile robot-control-sim --workspace /path/to/workspace` to retry recovery explicitly.
+Normal stop checks retained execution references before terminating the Runtime.
 Unconfirmed actions remain protected; `--force` explicitly authorizes runtime termination.
 Each runtime generation has a distinct Dora flow name, shown by `paos skill status`.
 See [runtime recovery and process ownership](user_development_guide/track_b/RUNTIME.md#runtime-recovery-and-process-ownership) for platform limits.

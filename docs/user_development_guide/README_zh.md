@@ -14,7 +14,7 @@
 
 ## 1. 选择接入点
 
-机器人模型、profile、Node 与 Skill 开发从 [TrackB](track_b/README_zh.md)开始；AgentTask、binding、验证或 installer 实现参见 [Core 开发者手册](../zh/03-developer-manual.md)。Agent bus、WebSocket 与持久化边界见[通信参考](COMMUNICATION_zh.md)。
+机器人模型、profile、Node 与 Skill 开发从 [TrackB](track_b/README_zh.md)开始；Tool API client、installer 或 Runtime 实现参见 [Core 开发者手册](../zh/03-developer-manual.md)。
 
 集成使用受治理的 Tool API，不在该路径之外让 Agent 直连机器人 SDK、Dora Node 或模拟器。
 
@@ -129,9 +129,9 @@ Hook 的环境契约：除 `PAOS_SKILL_NAME` / `PAOS_SKILL_VERSION` 外，PAOS �
 虚拟环境或调用外部工具，不要假定它可用。
 
 `profiles.<profile>.required_tools` 是可选字段：写了覆盖 Skill 级 `required_tools`，不写则继承。
-这一个字段同时承担两个契约——启动与状态健康检查要求就绪的 Tool 集合，以及 AgentTask 允许该 Skill
-调用的 Tool allowlist（`forge/binding.py` 冻结进 AgentTask 的 `required_tools` 就是同一份列表）。
-因此一个 Bundle 可以按 profile 暴露不同工具面，而同一 profile 的这两处始终一致。
+这一个字段同时承担两个契约——启动与状态健康检查要求就绪的 Tool 集合，以及宿主任务允许该 Skill
+调用的 Tool allowlist。因此一个 Bundle 可以按 profile 暴露不同工具面，而同一 profile 的这两处
+始终一致。
 
 `profiles.<profile>.required_tools` 需要支持该字段的 PAOS Core。不支持它的 Core（含 v1.0.0）会把整个
 Bundle 判为 `profiles.<profile> has unknown field(s): required_tools` 并拒绝安装，发布这类 Bundle 时
@@ -267,12 +267,12 @@ WebSocket association 提升为权威。
 - [ ] 可选启动钩子的参数、失败状态、重复执行与外部资源摘要经过验证；
 - [ ] Runtime profile 从干净环境启动并使全部 Tool context ready；
 - [ ] Tool-only profile 禁用 Gateway Agent API；
-- [ ] 通用 Agent tools、verification、experience、evolution 不需要能力专用分支。
+- [ ] 宿主侧 tools 与验证不需要 Core 增加能力专用分支。
 
 ## 后续阅读
 
 - [Core 开发者手册](../zh/03-developer-manual.md)
-- [Core 通信架构](COMMUNICATION_zh.md)
+- [Forge Tool API 契约](../forge/README_zh.md)
 - [Forge Tool API 契约](../forge/README_zh.md)
 
 ## TrackB 框架与 Skill 开发

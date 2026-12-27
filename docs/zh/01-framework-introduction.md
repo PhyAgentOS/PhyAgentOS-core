@@ -2,169 +2,116 @@
 
 [English](../en/01-framework-introduction.md) · [文档索引](../README_zh.md)
 
-> 文档版本：1.2.0 · 实现基线：2026-11-22 源码、配置 Schema 与测试。
+> 文档版本：1.2.0。
 
-## 1. 项目定位
+## 1. 定位
 
-PhyAgentOS 是面向具身任务的 Agent 框架。Agent 理解用户目标、选择 Forge Tool、定义任务级
-成功标准，并决定继续还是恢复；Forge Gateway 负责 Tool 执行、ToolEndpoint 选择、Dora
-集成以及机器人或仿真器访问。
+PhyAgentOS 是面向具身任务的 Forge 核心。它负责安装和运行版本化 Forge Skill、校验锁定的
+Node 制品、管理 Dora profile，并向独立的 Agent 宿主提供 Forge Gateway Tool API。
 
-该边界把认知规划与物理效果分离。通用 Agent tools、verification、任务经验、evolution、
-Skill activation 和动态 MCP 工具继续属于 Agent 平台；机器人动作统一使用 Forge
-Query/Action/Session Tool API。
+认知规划、模型接入、任务账本与用户对话属于宿主。内置 PAOS Agent 是参考宿主；任何能够调用本文档
+Tool API 的宿主都可以使用同一批 Skill。本仓库不运行 Agent loop，也不包含消息频道。
 
-## 2. 唯一物理执行面
+## 2. 执行边界
 
 ```text
-用户 / 消息渠道 / 定时事件
-              │
-              ▼
-      AgentLoop + Planner
-              │  绑定 AgentTask 或诊断 Query
-              ▼
-       ForgeToolClient ─────────► AgentTask SQLite + evidence
-              │                         │
-              │ HTTP Tool API           ▼
-              ▼                  ForgeTaskVerifier
- Gateway /tools → ToolInvocation        │
-              │                  verdict / PlanRevision
-              ▼
- ToolEndpoint → Dora → 机器人/仿真器
-
-终结 AgentTask ───────► Experience Coordinator ──► evolution ledger
+Agent 宿主（目标、模型、任务账本）
+        │  Query / Action / Session
+        ▼
+Forge Tool API client（本包） ──► Gateway /tools
+                                      │
+                                      ▼
+                              ToolInvocation → ToolEndpoint
+                                      │
+                                      ▼
+                                Dora → 机器人 / 仿真器
 ```
 
-绑定调用和诊断 Query 经过相同 Gateway endpoint；诊断 Query 不占 AgentTask 槽位，Action 与
-task-owned Session 必须使用冻结的 task binding。PAOS 不增加跨 Tool 资源租约，由所选 endpoint
-operation 的 `max_concurrency` 决定接纳结果。
+Gateway 拥有 admission 与执行。PAOS 拥有 Skill 安装、Runtime 生命周期与 Tool API client。
+宿主自行决定如何记录用户任务以及结果是否语义成功。
 
-## 3. 三类事实
+绑定 Action 与 Session 调用会返回 `invocation_id` 与 `attempt_id`。admission 不等于完成；
+取消受理、本地超时或 `unknown` 结果都不能证明物理动作已停止，也不能作为盲目重试的依据。
 
-| 事实 | 责任方 | 回答的问题 |
-|:-----|:-------|:-----------|
-| Execution | Forge Gateway | 哪个 Query 已完成，或哪个 Action/Session invocation 被接纳并如何终结？ |
-| Evidence | PAOS observation collector | Task-owned 物理执行前后观察到了什么？ |
-| Verdict | PAOS verification | 全部绑定调用是否满足用户目标、criteria 与 constraints？ |
+## 3. 身份
 
-Action/Session admission 不是完成。取消或停止被接受、本地超时或 `unknown` 结果都不能证明物理执行已经
-停止，也不能作为盲目重试的依据。
+| 身份 | 所有者 | 含义 |
+|:-----|:-------|:-----|
+| `tool_id` | Gateway | ToolSpec 声明的稳定 Tool 身份。 |
+| `endpoint_id` | Gateway | 一次调用选择的实现 Endpoint。 |
+| `invocation_id` | Gateway | 一次异步 Action 或 Session 生命周期。 |
+| `attempt_id` | Gateway | 一次执行 attempt。 |
+| `skill` / `version` | PAOS | 已安装 manifest v2 Bundle 身份。 |
+| `profile` | PAOS | 为 Skill 选择的命名 Dora 运行配置。 |
 
-## 4. 身份模型
+宿主可以增加自己的 task 或 revision 标识，但不能把它们当作 Gateway invocation 身份的别名。
 
-以下标识有意保持不同：
+## 4. Query、Action 与 Session
 
-- `task_id`：一个用户可见目标对应的 AgentTask 聚合；
-- `binding_id`：一份不可变 Skill/Runtime/ToolSpec 快照；
-- `revision_id`：任务内一次不可变规划世代；
-- Query/execution `record_id`：挂在 revision 下的一条 PAOS record；
-- `caller_id`：异步 admission 前持久化的 PAOS 生成身份；
-- `invocation_id`：Gateway 拥有的异步 Action 或 Session invocation；
-- `attempt_id`：Gateway 的一次执行尝试。
+- `query` 同步返回数据，可作为诊断读取。
+- `action` 异步执行：admission 返回 invocation，调用方继续核对 status 与 result。
+- `session` 是带所有权的异步资源，status/result 使用通用 invocation 路由，停止使用 Session
+  stop 路由。
 
-这些 ID 不能互相复制或视为别名。Forge 对 Tool 执行事实负责；AgentTask 只保存引用和任务级
-解释。
+所选 Endpoint operation 执行 `max_concurrency`；PAOS 不增加跨 Tool lease。ToolSpec 是
+input/output schema、readiness 与机器人 frame 信息的来源。
 
-## 5. AgentTask 生命周期
+## 5. Skill Runtime
 
-全局最多一个非终态 AgentTask。任务从 revision 1 开始，可包含多个绑定 Query、Action 与 Session。
-PlanRevision 只追加，既有 execution record 和 verification attempt 不会被重写。
+Skill Runtime 安装并管理 manifest v2 Bundle。安装要求安全 contained path、有界解包、
+SHA-256 文件清单、严格 manifest 校验、staging、原子替换与 rollback。
+
+每个 Node lock 固定 artifact ID、版本、平台、架构、归档类型、entrypoint 与 SHA-256。
+`executable_tar_gz` 只含一个根目录 executable；`directory_tar_gz` 只含一个以 entrypoint
+命名的根目录，内放可执行文件及其运行时树。
+
+托管 Runtime 要求 Dora CLI v0.4.1 与 `dora-message` v0.7.0 作为当前 Forge Skill 兼容基线。
+启动时执行可选 `start.sh`，按需启动本地 Dora 服务，启动命名 profile，并等待 Gateway
+`/tools` 与全部 required Tool context。健康的活动 Runtime 使其 manifest 成为 Gateway URL
+的唯一来源。
+
+## 6. Registry 与分发
+
+Skill 与 Node 下载使用匿名 Resource Registry（`resourceRegistry.url`、
+`PAOS_RESOURCE_REGISTRY_URL`）或显式 schema-v3 静态索引，只在执行明确 CLI 命令后发生。
+安装提交前校验归档大小与 SHA-256、每个锁定 Node 摘要以及 manifest。
+
+具体 Forge Skill、Node、模型与仿真资源不在本源码树或 Python 分发中，需在本地测试或部署时
+独立获取。
+
+## 7. 持久化
 
 ```text
-executing ── finalize success ──► succeeded
-    │
-    ├── finalize failure ───────► failed
-    ├── recovery verdict ───────► awaiting_replan ── begin revision ──► executing
-    └── cancel request ─────────► cancelling ── reconcile + finalize ─► cancelled/failed
+~/.PhyAgentOS/
+├── config.json
+├── skills/<skill>/            已安装 manifest v2 Bundle
+├── cache/                     内容寻址的 Registry 下载缓存
+├── forge_runtime/             独立安装的 Node 制品
+├── run/skills/<skill>.json    按 Skill 保存的 Runtime 状态
+└── logs/skills/               Runtime 生命周期日志
 ```
 
-Task tools 负责创建、读取、修订、finalize 与取消聚合；Tool API tools 读取 Tool context、调用
-Query/Action/Session、核对异步 status/result，并请求 cancel/stop。
+Runtime 状态与生命周期日志保存在 PAOS 数据目录下。
 
-## 6. 验证与恢复
+## 8. 代码地图
 
-验证模式为 `off`、`audit`、`enforce` 和 `recovery`。
-
-- `off` 根据绑定执行事实派生成功，不调用语义验证；
-- `audit` 记录 verdict，但保留执行派生终态语义；
-- `enforce` 要求合法任务契约，遇到缺证、非法输出、服务错误或 inconclusive 时 fail closed；
-- `recovery` 同样 fail closed，并允许返回 `replan_required`。
-
-恢复在相同 `task_id` 上追加有预算的 PlanRevision。Planner 接收 unmet criteria、保留约束、
-guidance、evidence references 和 deadline，再重新选择 Tool。未知 Action 效果只能按已持久化
-invocation ID 核实，PAOS 不会重复未知 admission POST。
-
-## 7. Evidence
-
-PAOS 通过 Gateway WebSocket 采集配置的图像源和可选 robot state，使用有界最新帧缓存、媒体与
-大小校验、SHA-256、source sequence 边界和工作区相对 artifact 引用。采集是 best-effort；
-Forge ToolResult 与事件仍是权威执行事实。
-
-第一次绑定物理执行前只执行一次前置采集；全部 task-owned 执行终结后，finalize 才进行后置采集与
-聚合验证。仅含 Query 的任务可以保存 Tool facts，但不会伪造 Action capture window。
-
-## 8. Skill Runtime
-
-Skill Runtime 管理 manifest v2 Bundle 和显式命名 Dora profile。Bundle 使用安全解包、
-SHA-256 清单、精确单 entrypoint Node lock、事务替换、持久化状态、生命周期日志以及 Gateway `/tools`
-健康检查。
-
-Skill 发现优先级为 workspace override、已安装 Skill、内置 Skill。健康活动 Runtime 会把
-Skill availability 传给 `SkillsLoader`、activation、experience 和 evolution；活动 manifest
-是 Gateway URL 的唯一来源。
-
-Registry 下载使用 `resourceRegistry.url`、`PAOS_RESOURCE_REGISTRY_URL` 或显式静态 index，
-只有显式 CLI 命令和确认后才会发生。PhyAgentOS 分发不包含具体 Forge Skill、Node、模型或
-仿真资源。
-
-## 9. Experience 与 evolution
-
-ExperienceCoordinator 记录全部 Agent tool calls，并把显式 Skill activation、AgentTask、
-AgentTask 冻结的 binding/版本、PlanRevision verdict、ToolInvocation 引用、verification attempt
-与 evidence reference 归入一条去敏 task episode。
-
-语义成功可支持受控 Skill candidate；与工作流相关的语义失败可形成规范化 observation 与
-作用域 Lesson cluster。基础设施、证据、Verifier、任务不可满足和不确定失败只保留诊断。
-Evolution fail-open，不能改变执行或验证结果。
-
-## 10. 持久化
-
-```text
-<workspace>/
-├── .paos/agent_tasks/tasks.sqlite3
-├── .paos/evolution/experience.sqlite3
-├── .paos/evolution/revisions/<skill>/
-├── skills/<skill>/SKILL.md
-└── artifacts/agent_tasks/<task_id>/
-    ├── before_snapshot.json
-    ├── after_snapshot.json
-    ├── evidence_bundle.json
-    └── evidence/
-```
-
-Runtime 安装与生命周期状态位于 PAOS 配置的数据路径中，与 AgentTask、evolution 持久化分离。
-Runtime 清理不会删除现有 evolution 数据。
-
-## 11. 代码地图
-
-| 领域 | 路径 |
+| 区域 | 路径 |
 |:-----|:-----|
-| Agent Loop 与通用工具 | `PhyAgentOS/agent/` |
-| Tool API client、binding 与 AgentTask | `PhyAgentOS/forge/tool_client.py`、`PhyAgentOS/forge/binding.py`、`PhyAgentOS/forge/task.py` |
-| Agent Forge tools | `PhyAgentOS/agent/tools/forge_tool_api.py`、`forge_task.py` |
+| CLI（`paos skill`、`paos forge-node`） | `PhyAgentOS/cli/commands/` |
+| Forge Tool API client | `PhyAgentOS/forge/tool_client.py` |
 | Skill Runtime | `PhyAgentOS/skill_runtime/` |
-| 内置 Agent 工作流 Skills | `PhyAgentOS/skills/` |
-| Verification | `PhyAgentOS/verification/`、`PhyAgentOS/agent/session_verifier.py` |
-| Experience 与 evolution | `PhyAgentOS/agent/experience/` |
+| 配置 | `PhyAgentOS/config/` |
+| 公共工具 | `PhyAgentOS/utils/` |
 
-## 12. 当前实现范围
+## 9. 实现范围
 
-当前 Runtime 通过统一 Tool API 支持 Query、Action 与 Session。跨 Tool 资源租约、Registry
-隐式下载和内置具体机器人/仿真制品不在实现契约内。
+本核心支持 Tool discovery/context、Query、Action 与 Session 的 Tool API 传输；校验后安装与
+删除 Skill；安装并验证锁定 Node；以及托管 Dora Runtime 的启动、状态、切换、核对与停止。
+跨 Tool 资源 lease、隐式 Registry 下载、打包机器人资源与内嵌 Agent loop 不在实现范围内。
 
 ## 后续阅读
 
 - [用户手册](02-user-manual.md)
 - [Core 开发者手册](03-developer-manual.md)
+- [Forge 配置参考](04-forge-configuration-reference.md)
 - [Forge Tool API 接入契约](../forge/README_zh.md)
-- [Agent 经验与 Skill 自进化](05-agent-experience-and-skill-evolution.md)

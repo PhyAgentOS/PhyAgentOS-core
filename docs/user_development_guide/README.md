@@ -10,7 +10,7 @@ Use the [TrackB Skill development manual](track_b/SKILL_DEVELOPMENT.md) to choos
 
 ## 1. Choose the integration point
 
-Start with [TrackB](track_b/README.md) for robot models, profiles, Nodes and Skills. Read the [Core developer manual](../en/03-developer-manual.md) for AgentTask, binding, verification or installer implementation. Use the [communication reference](COMMUNICATION.md) for Agent bus, WebSocket and persistence boundaries.
+Start with [TrackB](track_b/README.md) for robot models, profiles, Nodes and Skills. Read the [Core developer manual](../en/03-developer-manual.md) for the Tool API client, installer, or Runtime implementation.
 
 Integrations use the governed Tool API; do not connect Agent code directly to a robot SDK, Dora Node or simulator outside that path.
 
@@ -129,9 +129,9 @@ CUDA PyTorch, transformers, or similar.
 
 `profiles.<profile>.required_tools` is optional: when present it overrides the Skill-wide
 `required_tools`, and a profile that omits it inherits that list. The field carries two contracts at
-once - the Tool set the startup and status health checks require, and the Tool allowlist the AgentTask
-may call (`forge/binding.py` freezes the same list into the AgentTask). One Bundle can therefore
-expose a different Tool surface per profile while both checks stay in agreement for a given profile.
+once - the Tool set the startup and status health checks require, and the Tool allowlist the host
+task may call. One Bundle can therefore expose a different Tool surface per profile while both
+checks stay in agreement for a given profile.
 
 `profiles.<profile>.required_tools` needs a PAOS Core that knows the field. An older Core, including
 v1.0.0, rejects the whole Bundle with
@@ -280,12 +280,12 @@ Bundle, node digests, profile, and environment used.
       digests are verified.
 - [ ] Runtime profile starts from a clean environment and reaches all Tool contexts.
 - [ ] Gateway Agent API is disabled for the Tool-only profile.
-- [ ] General Agent tools, verification, experience, and evolution require no capability-specific fork.
+- [ ] Host-specific tools and verification require no capability-specific fork in Core.
 
 ## Next reading
 
 - [Core Developer Manual](../en/03-developer-manual.md)
-- [Core Communication Architecture](COMMUNICATION.md)
+- [Forge Tool API Contract](../forge/README.md)
 - [Forge Tool API Contract](../forge/README.md)
 
 ## TrackB framework and Skill development

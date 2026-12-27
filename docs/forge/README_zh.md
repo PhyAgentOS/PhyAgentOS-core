@@ -4,7 +4,7 @@
 
 > 适用于 PhyAgentOS 1.2.0。
 
-本文是公开 Tool API 路由、身份和 invocation/task 语义的统一契约。节点消息与 dataflow 参见 [TrackB 协议](../user_development_guide/track_b/PROTOCOLS_zh.md)；可选交互另有[受限扩展契约](../interaction/README_zh.md)。
+This is the canonical reference for public Tool API routes, identities and invocation/task semantics. Node-side messages and dataflow belong to [TrackB protocols](../user_development_guide/track_b/PROTOCOLS_zh.md). Task aggregation, evidence, and semantic verification belong to the agent host; this core provides the Tool API client and Skill Runtime.
 
 ## 1. 执行边界
 
@@ -69,12 +69,26 @@ POST /invocations/{invocation_id}/cancel
 ```
 
 Result HTTP 202 表示 pending。Cancel HTTP 200/202 表示取消请求已处理或接受，不证明停止。
-Timeout 表示远端状态未知。显式 `unknown` 终态会以失败关闭 PAOS 记账，但物理效果仍不确定，
-不能触发盲目重试。
 
-PAOS 在 admission 前持久化 Action intent 与生成的 caller ID，并保留 Gateway 返回的每个
-invocation/attempt identity。Timeout 或传输错误形成 `unknown` record；恢复只能读取已持久化
-invocation ID，绝不盲目重复 POST。
+Query 和 Action 可省略顶层参数 `timeout_ms`，使用 Gateway 默认值。该参数受
+`tools.invoke_timeout_ms` 限制，无法延长 Host 的观察时间。若 Gateway 1.1.4 明确返回
+HTTP 400 提示该参数超限，且未分配调用或尝试编号，PAOS 将该次请求记为派发前拒绝
+（`failed`、`rejected_before_dispatch=true`）。可在原任务内省略该参数或调低到上限以内
+重新提交。Action 仍须通过审批。
+
+PAOS 在提交前记录动作意图和 caller ID。启动 Action 或 Session 时，如果等待连接或建立连接失败，
+且请求体尚未交给传输层，PAOS 会记录 `failed` 和 `rejected_before_dispatch=true`。
+可在原任务内重试，也可取消任务。请求体交给传输层后发生超时或传输错误，会留下 `unknown` 记录。
+本地任务可以按失败结算，但 PAOS 仍会保留远端引用，在同一 Runtime 实例上阻止创建新任务。
+
+- 有 `invocation_id` 时，在原会话查询或请求取消原调用。若状态只返回 `completed`，
+  PAOS 会读取 `/result` 确认结果。恢复过程只发送 GET 请求。
+- 没有编号时，PAOS 无法查询原调用，也不会自动重发。请操作员核实设备状态，
+  再决定是否停用原 Runtime 并启动新实例。新实例不会改变旧调用的执行记录。
+
+任务调用会核对冻结的 Runtime 和当前 Gateway 身份。强制停止时，如果无法确认 Gateway
+身份，PAOS 会跳过远端取消与停止请求并记入审计日志，继续清理本地进程。
+本地进程退出不能证明远端动作已经停止。
 
 ## 5. Session 契约
 
@@ -86,7 +100,7 @@ PAOS 将 Session ownership 记为 `task`、`shared` 或 `runtime`。Task 只能�
 Session；shared Session 可跨 task finalize 存续；runtime-owned Session 由 Agent 外部管理。
 非终态 task-owned Session 阻止 finalize，Runtime stop 也会计入全部活动 Session。
 
-## 6. Agent tools
+## 6. 宿主 tools
 
 | Tool | 契约 |
 |:-----|:-----|
@@ -105,7 +119,7 @@ Session；shared Session 可跨 task finalize 存续；runtime-owned Session 由
 | `forge_task_cancel` | 取消非终态 Action，并停止 task-owned Session。 |
 
 无 Runtime 时仍提供诊断 context tool；受治理 tools 要求恰好一个健康活动 Skill Runtime。
-现有通用 Agent tools 与动态 MCP tools 独立保持注册。
+宿主侧的通用 tool 不属于本契约。
 
 ## 7. Binding、Identity 与关联
 
@@ -126,21 +140,54 @@ ToolSpec hash 与 Node artifact ID。每次执行都复核 allowlist、semantics
 
 关联必须显式保存；这些 ID 不是别名，也不能相互派生。
 
-## 8. AgentTask 模型
+## 8. 宿主任务模型
 
-全局最多一个非终态 AgentTask；诊断 Query 不占槽位。创建与更新使用 SQLite WAL 和 immediate
-transaction。Task 包含只追加 PlanRevision；每个 revision 包含 Tool records、semantic verdict
-和 verification attempts。
+同一工作区同时允许一个非终态 AgentTask。任务使用 SQLite 记录所属会话、Runtime 实例和执行状态。
+中断时，Host 会先取消任务拥有的 Action，再按启动顺序的逆序停止任务拥有的 Session。
+首次取消时，Host 核实 Runtime 和 Gateway 身份后直接发送停止请求，再轮询目标状态。
+共享 Session 仍由其所有者管理。只有收到远端终态证据后，才继续停止上游服务。
+取消中的任务在最后一项确认后自动结算。普通对账不会自动结束仍在执行的任务。
 
-```text
-executing
-  ├─ finalize → succeeded | failed
-  ├─ recovery verdict → awaiting_replan → begin_revision → executing
-  └─ cancel → cancelling → reconcile → finalize → cancelled | failed
+以 PAMM 为例，先启动 `pamm.policy`，再启动 `pamm.benchmark.run`，两者均使用
+`ownership="task"`。正常完成时先取评测终态和 `result_file`，再停 policy 并调用
+`forge_task_finalize`。中断时先请求停止 benchmark，等待当前 episode 结束后才会请求停止 policy。
+同一会话可再次调用 `forge_task_cancel` 继续清理。不要重新提交原评测。
+若进程在收到停止回执前退出，显式取消会先核对 Runtime、Gateway 和目标调用的状态。
+只有目标仍在执行且没有停止回执时，才会再次请求停止。普通对账只查询远端状态。
+若任务已结束但本地绑定释放失败，排除文件系统故障后可重复清理。
+
+- Agent 运行或等待审批期间也可以输入 `/cancel` 或 `/pause`。`/cancel` 清理当前任务并保留对话。
+  `/exit`、Ctrl+C 以及 SDK 的 `abort()`、`close()` 请求清理。
+- 要保留远端工作，用 `/pause` 或 SDK 的 `await host.pause()`，再以原会话 ID 恢复。
+- CLI 清理默认等待 60 秒，SDK 的 `cleanup_timeout_s` 默认 5 秒。超时后保留未确认记录。
+  CLI 会显示恢复命令，SDK 可检查 `host.cleanup_warning`。
+
+原会话不可用时，在终端运行以下命令。第一条只向 Gateway 发 GET，列出任务并更新本地记录。
+第二条需要人工确认任务 ID，可重复运行以继续等待或推进到下一个 Session。
+
+```bash
+paos skill reconcile pamm
+paos skill reconcile pamm --cancel-task <task-id> --wait-seconds 120
 ```
 
-Tool record 终结后，后续 observation 不改写执行事实。Recovery revision 保持相同 task ID，
-并受 replan count 与 deadline 限制。
+若没有远端编号，先独立核实设备和任务状态。仅在原 Runtime 已停止或已替换后，
+操作员才可确认执行 `paos skill reconcile pamm --retire-task <task-id>`，将旧任务在本地记为失败。
+该命令保留执行记录，无法证明设备已停止。
+
+### 旧版 Skill 的文件工具
+
+CLI 与 Python SDK 均读取 `agentHost.codingTools`，默认开启。关闭后新旧工具名同时不可用。
+读取评测结果可调用 `read({"path": "<result_file>"})`，优先用绝对路径。
+单行 JSON 超过 50 KiB 时可使用 `read_file`。单行连同行号超过 128,000 字符会明确报错。
+相对路径以 Agent 工作目录为基准。旧名调用也经过 Host 的授权与审计。
+
+| 旧工具 | 当前接口 |
+|---|---|
+| `read_file` | 保留 `path`、`offset`、`limit`，返回带行号的文本，默认 2,000 行 |
+| `write_file` | `write`，保留 `path`、`content` |
+| `edit_file` | `edit`，转换 `old_text`、`new_text`，支持 `replace_all` |
+| `list_dir` | `ls`，转换 `max_entries`，递归时使用 `find` |
+| `exec` | `bash`，支持 `working_dir` 和以秒为单位的 `timeout` |
 
 ## 9. Evidence 与 verification
 

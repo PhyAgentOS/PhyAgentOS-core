@@ -1,0 +1,30 @@
+{
+	"name": "@paos/agent-workspace",
+	"version": "0.0.0",
+	"private": true,
+	"type": "module",
+	"description": "PAOS Agent Core and model workspace.",
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"workspaces": [
+		"agent_core",
+		"agent_model"
+	],
+	"devDependencies": {
+		"@types/cross-spawn": "6.0.6",
+		"@types/hosted-git-info": "3.0.5",
+		"@types/node": "22.19.19",
+		"@types/proper-lockfile": "4.1.4",
+		"@types/semver": "7.7.1",
+		"esbuild": "0.28.2",
+		"typescript": "7.0.2"
+	},
+	"scripts": {
+		"build:model": "npm run build -w @paos/agent-model",
+		"build:core": "npm run build -w @paos/agent-core",
+		"bundle": "npm run bundle -w @paos/agent-core",
+		"build": "npm run build:model && npm run build:core && npm run bundle",
+		"test": "npm run build:model && npm run test -w @paos/agent-model && npm run build:core && npm run test -w @paos/agent-core && npm run bundle"
+	}
+}

@@ -1,14 +1,16 @@
-# 从自然语言对话到可编辑的仿真流程
+# 从运行中的 Skill 到可编辑的仿真流程
 
 [English](README.md) | [简体中文](README_zh.md)
 
-先体验熟悉的对话 CLI，再在 MuJoCo 中运行 Piper 小任务，把查看器替换为 MP4 录制节点，最后修改一份本地节点副本并重新接入。无需真实机器人。
+先运行一个 MuJoCo 中的 Piper 小任务，把查看器替换为 MP4 录制节点，最后修改一份本地节点
+副本并重新接入。无需真实机器人。
 
-**验证状态：** 三种原生 Tool API 流程已在 Linux x86_64 验证通过。[功能报告与视频](VALIDATION_zh.md)记录了结果、首次失败及适用范围；本次未验证由模型驱动的对话操作。
+**验证状态：** 三种原生 Tool API 流程已在 Linux x86_64 验证通过。[功能报告与视频](VALIDATION_zh.md)记录了结果、首次失败及适用范围；本次未验证由宿主驱动的自然语言对话操作。
 
-## 1. 从熟悉的对话开始
+## 1. 理解组件
 
-`paos agent` 类似编程 Agent CLI：接受目标、展示工具活动、支持多轮追问。**Skill** 打包工作流程、机器人工具及连接可执行 **Node** 的 **dataflow**；**profile** 选择其中一种具体配置。
+**Skill** 打包工作流程、机器人工具及连接可执行 **Node** 的 **dataflow**；**profile** 选择
+其中一种具体配置。`paos` CLI 负责安装和运行 Skill；独立的 Agent 宿主负责发起 Tool 调用。
 
 在包含本示例的仓库根目录操作，使用 Linux x86_64、Python 3.11 或 3.12：
 
@@ -16,13 +18,10 @@
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .
-paos onboard
-paos provider configure openrouter
-paos provider use openrouter --model anthropic/claude-sonnet-4
-paos agent
 ```
 
-可按[模型配置指南](../../docs/zh/02-user-manual.md#2-配置模型与-forge)选择自己支持的服务商和模型，在隐藏输入中填写密钥。先问：“解释已安装的 Skill 和运行中的 profile 有什么区别，暂时不要启动任何东西。”按 Ctrl+D 退出。聊天需要模型连接，后面的确定性动作脚本不需要模型账号。
+后面的确定性动作脚本不需要模型账号。若要以对话方式驱动相同的 Tool，请在 Skill 运行后使用
+自己的 Forge Agent 宿主。
 
 ## 2. 生成本地教程 Skill 并运行查看器 profile
 
@@ -52,13 +51,13 @@ paos skill stop robot-control-sim-beginner
 
 构建脚本不修改已安装的原始包，而是生成两个本地对比 profile，并为 Tool 控制输入显式设置 queue_size=1000，缓解已发布 profile 的消息丢失问题（[Gateway #13](https://github.com/PhyAgentOS/adapter-forge-gateway/issues/13)）。有限队列不能修复所有传输或结果查询竞态，动作失败仍会让测试失败。查看器会显示仿真机械臂。脚本先读取关节及限位，再复位，让 joint1 相对初始位置移动 0.2 弧度，最后再次复位。预期报告 `"passed": true`，三个 Action 都成功，关节误差不超过 0.03 弧度。HTTP 接收回执不代表动作成功。
 
-也可在 Skill 运行时打开 `paos agent`，输入：“在当前 Piper 仿真中读取关节及限位，复位，让 joint1 到 0.2 弧度，其余关节保持初始值，再复位。逐个等待 Action 最终结果；失败时报告原因，不自动重放结果不确定的动作。”保留独立的功能报告，切换 profile 前停止当前 Skill。
+也可在 Skill 运行时通过 Forge Agent 宿主输入：“在当前 Piper 仿真中读取关节及限位，复位，让 joint1 到 0.2 弧度，其余关节保持初始值，再复位。逐个等待 Action 最终结果；失败时报告原因，不自动重放结果不确定的动作。”保留独立的功能报告，切换 profile 前停止当前 Skill。
 
 本示例锁定 robot-control-sim 0.1.2、九个 [Node 制品](../robot-control-sim-piper-x/node-locks.json)和 [Dora 0.4.1](https://github.com/dora-rs/dora/releases/tag/v0.4.1)，不可混用 Forge 2.x / Dora 1.x。Registry 的 `--version` 校验当前下载条目，并非历史版本查询。若当前条目已升级，使用保留且校验过的官方包：`paos skill install /absolute/path/robot-control-sim-0.1.2.tar.gz --local`。
 
 ## 3. 把查看器替换为录制节点
 
-Agent/Tool API → Gateway → 运动与控制节点 → MuJoCo 的链路不变，只把观察端 image_viewer 换成 video_recorder，输入为 `mujoco/image/angle`。构建脚本只读原始 Skill，创建新的 `robot-control-sim-beginner`，保留查看器 profile，增加 `mujoco-piper-record`。
+宿主/Tool API → Gateway → 运动与控制节点 → MuJoCo 的链路不变，只把观察端 image_viewer 换成 video_recorder，输入为 `mujoco/image/angle`。构建脚本只读原始 Skill，创建新的 `robot-control-sim-beginner`，保留查看器 profile，增加 `mujoco-piper-record`。
 
 ```bash
 paos skill start robot-control-sim-beginner --profile mujoco-piper-record

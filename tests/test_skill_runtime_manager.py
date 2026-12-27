@@ -18,7 +18,7 @@ from PhyAgentOS.skill_runtime.runtime_manifest import (  # noqa: E402
     normalize_arch,
     normalize_platform,
 )
-from PhyAgentOS.skill_runtime.state import RuntimeState, RuntimeStateStore  # noqa: E402
+from PhyAgentOS.skill_runtime.state import RuntimeState, RuntimeStateStore, StateError  # noqa: E402
 
 
 def _setup(tmp_path: Path) -> tuple[SkillCatalog, Path, Path, RuntimeStateStore]:
@@ -403,3 +403,21 @@ def test_start_hook_receives_profile_and_runtime_context(tmp_path, monkeypatch) 
         "move-arm-by-ee",
         "1.0.0",
     ]
+
+
+def test_runtime_state_v2_rejects_old_or_incomplete_records() -> None:
+    state = RuntimeState(
+        skill_name="runtime-skill",
+        profile="local",
+        status="running",
+        flow_name="paos-runtime-skill-local",
+        gateway_url="http://127.0.0.1:19094",
+    ).to_dict()
+    state["state_version"] = 1
+    with pytest.raises(StateError, match="state_version must be 2"):
+        RuntimeState.from_dict(state)
+
+    state["state_version"] = 2
+    del state["runtime_instance_id"]
+    with pytest.raises(StateError, match="missing field.*runtime_instance_id"):
+        RuntimeState.from_dict(state)

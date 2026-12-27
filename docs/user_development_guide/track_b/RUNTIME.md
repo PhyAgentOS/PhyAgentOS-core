@@ -17,7 +17,7 @@ This guide targets Core v1.2.0. The recorded example uses Core v1.1.0, Dora CLI 
 | Node / Dora runtime | Dora and Node processes | Port traffic, compute loops, device/simulator lifecycles |
 
 Tool Runtime does not require another process named runtime; Skill Runtime is not a control algorithm.
-AgentTask manages goals, bindings, evidence and verdicts without replacing Gateway/provider execution facts.
+Host tasks manage goals, bindings, evidence and verdicts without replacing Gateway/provider execution facts.
 
 ## 2. Logical architecture and relationships
 
@@ -26,7 +26,7 @@ AgentTask manages goals, bindings, evidence and verdicts without replacing Gatew
 ```mermaid
 flowchart LR
     A["External Agent / application"]
-    C["Core: Skill workflows and AgentTask"]
+    C["Core: Skill Runtime and Tool API"]
     subgraph G["Gateway Adapter"]
         API["Caller API"]
         CAT["Logical ToolSpec catalog"]
@@ -130,22 +130,16 @@ Implementation:
 [environment materialization](../../../PhyAgentOS/skill_runtime/installer.py),
 [RuntimeManager](../../../PhyAgentOS/skill_runtime/manager.py),
 [manifest/profiles](../../../PhyAgentOS/skill_runtime/manifest.py),
-[RuntimeState](../../../PhyAgentOS/skill_runtime/state.py),
-[task binding](../../../PhyAgentOS/forge/binding.py).
+[RuntimeState](../../../PhyAgentOS/skill_runtime/state.py).
+
+Host task binding and verification are outside this core.
 
 ### Runtime recovery and process ownership
 
-`paos skill reconcile <name> [--workspace /path/to/workspace]` uses Gateway GETs to
-recover retained Action/Session references, including `unknown` executions in
-already-finished tasks. It checks the frozen Runtime and Gateway identities,
-updates execution facts without changing the task verdict, and releases a terminal
-task's binding only when all its remote executions have confirmed terminal states.
-Agent startup uses the same recovery; normal `skill stop` retries it before checking
-the active-reference guard. Unreachable or replaced Gateways, missing task journals
-and unknown remote states retain references. A busy lifecycle lock or a missing
-Runtime state is reported as retained, never raised: recovery must not block agent
-startup or a non-forced stop. Reconciliation sends no control POSTs.
-Interaction-governed tasks retain their supervisor recovery boundary.
+Normal `skill stop` retries retained-reference reconciliation before checking the
+active-reference guard, then verifies Dora flow absence. Unreachable or replaced
+Gateways and unknown remote states retain references; reconciliation sends no
+control POSTs. Reconciliation must not block a non-forced stop.
 
 Stop verifies Dora flow absence after the command returns. Missing Dora, failed
 queries and malformed JSON are observation errors, not proof of termination.
@@ -156,8 +150,8 @@ generation cannot overwrite outstanding references or known live processes. On a
 cold host, `start` first restores the coordinator and strictly rechecks the previous
 flow before replacing its state. If observation still fails, the previous state is
 preserved. Each new generation uses a unique flow name so rollback targets only that
-launch. Persistent Agent recovery uses the same locked reconciliation path as the CLI;
-busy locks and mismatched Runtime identities never fall through to another writer.
+launch. Busy lifecycle locks and mismatched Runtime identities never fall through to
+another writer.
 
 Newly launched nodes receive `PAOS_RUNTIME_INSTANCE_ID` in their dataflow environment,
 including when a shared daemon starts them. Linux tracking discovers same-user
@@ -329,7 +323,7 @@ Query `sim.get_robot_info` and Tool context first; do not substitute Piper X `pi
 | Simulation descriptor/reset orchestration | [sim-control runner](https://github.com/PhyAgentOS/operator-sim-control-policy/blob/85679a4be8953e9071de426c7c0973155121d96f/src/sim_control_policy_node/runner.py) |
 | Gripper Tool provider | [gripper_action_policy runner](https://github.com/PhyAgentOS/operator-gripper-action-policy/blob/bb69223497b944dd1a0f6fe9ecb36486168a8cc4/src/gripper_action_policy_node/runner.py) |
 | Controllers, simulator, viewer | [Node source mapping](REPOSITORIES.md#3-robot-control-sim-node-to-source-mapping) |
-| Core HTTP client and Agent wrappers | [ForgeToolClient](../../../PhyAgentOS/forge/tool_client.py), [Agent tools](../../../PhyAgentOS/agent/tools/forge_tool_api.py) |
+| Core HTTP client | [ForgeToolClient](../../../PhyAgentOS/forge/tool_client.py) |
 
 This table locates responsibilities; Release/build provenance must establish any source-to-historical-binary mapping.
 For Node publication and Skill lock updates, see the [development manual](SKILL_DEVELOPMENT.md).

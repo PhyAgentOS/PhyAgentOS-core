@@ -4,7 +4,7 @@
 
 > Applies to PhyAgentOS 1.2.0.
 
-This is the canonical reference for public Tool API routes, identities and invocation/task semantics. Node-side messages and dataflow belong to [TrackB protocols](../user_development_guide/track_b/PROTOCOLS.md); optional interaction has its own [restricted extension contract](../interaction/README.md).
+This is the canonical reference for public Tool API routes, identities and invocation/task semantics. Node-side messages and dataflow belong to [TrackB protocols](../user_development_guide/track_b/PROTOCOLS.md). Task aggregation, evidence, and semantic verification belong to the agent host; this core provides the Tool API client and Skill Runtime.
 
 ## 1. Execution boundary
 
@@ -70,13 +70,32 @@ POST /invocations/{invocation_id}/cancel
 ```
 
 Result HTTP 202 means pending. Cancel HTTP 200/202 means the cancellation request was processed or
-accepted; it does not prove stop. A timeout means the remote state is unknown. An explicit
-`unknown` terminal outcome closes PAOS accounting as a failure but remains physically uncertain and
-must not trigger a blind retry.
+accepted; it does not prove stop.
 
-Before admission PAOS persists an Action intent and its generated caller ID. Every returned
-invocation/attempt identity is retained. A timeout or transport error leaves an `unknown` record;
-recovery may only read a persisted invocation ID and never repeats the POST blindly.
+Queries and Actions can omit the top-level `timeout_ms` to use the Gateway default.
+The Gateway caps it at `tools.invoke_timeout_ms`. It cannot extend the Host observation window.
+When Gateway 1.1.4 returns HTTP 400 explicitly reporting that the requested timeout exceeds
+this limit and supplies no invocation or attempt ID, PAOS records the request as `failed`
+with `rejected_before_dispatch=true`. Submit a corrected request in the same task by omitting
+the field or reducing it to the limit or below. Actions still require approval.
+
+PAOS records the Action intent and caller ID before dispatch. If an Action or Session cannot
+obtain a connection before the transport takes the body, PAOS records `failed` with
+`rejected_before_dispatch=true`. You can retry in the same task or cancel it.
+A timeout or transport error after the handoff leaves an `unknown` record.
+The task may close locally as failed, but PAOS retains remote references and
+blocks new tasks on that Runtime instance while the task-owned execution is unresolved.
+
+- With an `invocation_id`, use the original conversation to check or request cancellation of that
+  invocation. A bare `completed` phase triggers a read of `/result`. Recovery uses only GET requests.
+- Without an ID, PAOS cannot query the invocation and will never resubmit it automatically.
+  An operator must check the device before deciding whether to retire the Runtime and start a new
+  instance. A new instance leaves the original execution record intact.
+
+Task calls check the frozen Runtime binding and live Gateway identity. During a forced stop,
+PAOS skips remote cancellation and stop requests if it cannot confirm the Gateway identity.
+It records skipped requests in the audit log and continues local process cleanup. Local process
+exit does not establish that remote motion stopped.
 
 ## 5. Session contract
 
@@ -89,7 +108,7 @@ Session, shared Sessions remain live across task finalization, and runtime-owned
 managed outside the Agent. Non-terminal task-owned Sessions block finalization and Runtime stop
 also accounts for all active Sessions.
 
-## 6. Agent tools
+## 6. Host tools
 
 | Tool | Contract |
 |:-----|:---------|
@@ -108,8 +127,7 @@ also accounts for all active Sessions.
 | `forge_task_cancel` | Cancel non-terminal Actions and stop task-owned Sessions. |
 
 The diagnostic context tool remains available without a Runtime. Governed tools require exactly
-one healthy active Skill Runtime. Existing general Agent tools and dynamic MCP tools remain
-registered independently.
+one healthy active Skill Runtime. Host-side general tools remain outside this contract.
 
 ## 7. Binding, identity, and correlation
 
@@ -130,21 +148,63 @@ task execution rechecks membership, semantics, readiness, ToolSpec hash, and Run
 
 Correlation is explicit. IDs are not aliases and are not derived from one another.
 
-## 8. AgentTask model
+## 8. Host task model
 
-Only one AgentTask may be non-terminal globally; diagnostic Query does not occupy the slot. Creation and
-updates use SQLite WAL and immediate transactions. A task contains an append-only list of
-PlanRevisions. Each revision contains Tool records, a semantic verdict, and verification attempts.
+One workspace can have one non-terminal AgentTask. SQLite records the owning conversation,
+Runtime generation and execution status. Cancellation stops task-owned Actions first, then
+task-owned Sessions in reverse start order. After verifying Runtime and Gateway identity, the
+Host sends the first stop or cancel request before polling the target's status.
+Shared Sessions stay with their owners. The Host
+waits for terminal evidence before stopping each upstream service. A cancelling task settles
+on the last required terminal observation. Reconciliation leaves ordinary executing tasks open.
 
-```text
-executing
-  ├─ finalize → succeeded | failed
-  ├─ recovery verdict → awaiting_replan → begin_revision → executing
-  └─ cancel → cancelling → reconcile → finalize → cancelled | failed
+For PAMM, start `pamm.policy` before `pamm.benchmark.run` with `ownership="task"` for both.
+On normal completion, retrieve the terminal benchmark result and `result_file`, stop the policy
+and call `forge_task_finalize`. On interruption, the benchmark stops at the episode boundary
+before the policy receives a stop request. Repeat `forge_task_cancel` in the original conversation
+to continue cleanup. Do not resubmit the benchmark.
+If the process exits before a stop acknowledgement arrives, explicit cancellation verifies
+the Runtime, Gateway and current invocation before retrying an unconfirmed stop on a live
+target. Routine reconciliation only reads remote state. If local release fails after the task
+ends, correct the storage issue and repeat cleanup.
+
+- Use `/cancel` or `/pause` during a turn or at an approval prompt.
+  `/cancel` cleans up while keeping the conversation open. `/exit`, Ctrl+C and the SDK methods
+  `abort()` and `close()` request cleanup.
+- Use `/pause` or `await host.pause()` to keep work running. Resume with the same conversation ID.
+- The CLI waits up to 60 seconds for cleanup. SDK `cleanup_timeout_s` defaults to 5 seconds.
+  Unconfirmed executions retain their guards. Check the CLI warning or SDK `host.cleanup_warning`.
+
+When the original conversation is unavailable, inspect the journal from a terminal. The first
+command uses Gateway GETs only. The second requires interactive confirmation and can be
+repeated to continue waiting or move on to the next Session.
+
+```bash
+paos skill reconcile pamm
+paos skill reconcile pamm --cancel-task <task-id> --wait-seconds 120
 ```
 
-Once a Tool record is terminal, later observations do not rewrite its execution fact. A recovery
-revision keeps the same task ID and is bounded by replan count and deadline.
+If no remote ID is available, verify the device and execution independently. Only after the
+original Runtime is stopped or replaced can an operator confirm
+`paos skill reconcile pamm --retire-task <task-id>` to record a local failure. This preserves
+the execution journal and cannot establish that the device has stopped.
+
+### Older Skill tools
+
+The CLI and Python SDK use `agentHost.codingTools`, enabled by default. Disabling it removes
+both names. Read benchmark results with `read({"path": "<result_file>"})`. Prefer an absolute
+path. Relative paths resolve from the Agent working directory. Aliases use the same Host
+authorization and audit as current tools.
+Use `read_file` for single-line JSON above 50 KiB. A single line exceeding 128,000 characters
+including its line number returns an explicit error.
+
+| Older name | Current interface |
+|---|---|
+| `read_file` | Numbered text with `path`, `offset` and `limit`, defaulting to 2,000 lines |
+| `write_file` | `write` with `path` and `content` |
+| `edit_file` | `edit` with translation of `old_text`, `new_text` and `replace_all` |
+| `list_dir` | `ls` with `max_entries` mapped to `limit`, or `find` for recursive listing |
+| `exec` | `bash` with `working_dir` and `timeout` in seconds |
 
 ## 9. Evidence and verification
 

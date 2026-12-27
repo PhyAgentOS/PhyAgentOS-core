@@ -4,10 +4,10 @@ __pycache__
 *.pyd
 *.egg-info
 dist/
+**/dist
+**/node_modules
 build/
 .git
 .env
 .assets
-node_modules/
-bridge/dist/
 workspace/

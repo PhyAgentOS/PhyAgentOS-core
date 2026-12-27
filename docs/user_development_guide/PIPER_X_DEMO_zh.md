@@ -32,7 +32,7 @@ Agent / diagnostic Tool API client
 源码索引中的最新 Forge 2.x / Dora 1.x 与本例运行基线不同，不得混装。
 
 完整开发顺序为：确认上游版本和锁 → 准备模型 → 生成独立 profile → 验证 FK/伺服 →
-打包与本地安装 → 验证两种原生 Action → 按需验证 AgentTask → 停止资源 → 登记并发布派生 Skill。
+打包与本地安装 → 验证两种原生 Action → 按需通过宿主任务验证 → 停止资源 → 登记并发布派生 Skill。
 前八步完成后可得到本地可运行的派生包；最后一步仍须通过所用资源平台的流程。
 
 ## 2. 准备环境和上游 Skill
@@ -241,11 +241,10 @@ Gateway raw invocation 的 `phase=completed` 表示终结；执行成功还需�
 `data.result.status=succeeded`。不能等待不存在的 `phase=succeeded`。
 超时请求取消后停止本轮；unknown 不自动重发，也不当作 pending 或成功。
 
-此脚本是开发者执行链诊断，不创建 AgentTask，也不产生独立模型 verdict。
-若要测试完整 Agent 工作流，配置自己的模型 Provider 后，通过 `paos agent` 明确选择此 Skill，
-要求只完成一个关节或末端目标。Agent 应激活 primary Skill、创建并绑定 AgentTask，
-执行终结后 finalize，再检查持久化 verdict。复用 fixtures 的一个目标即可，避免同时改变任务和模型。
-执行成功但 verdict 为空时，分别报告两个事实；Verifier 错误不应触发重新运动。
+此脚本是开发者执行链诊断，不创建宿主任务，也不产生语义 verdict。
+若要测试完整路径，请启动此 Skill，并通过 Forge Agent 宿主请求一个 fixture 关节或末端目标。
+宿主负责读取 Tool context、调用 Action、核对 invocation，并自行做任务级验证。Core 只报告执行
+事实：执行成功但宿主 verdict 为空或无结论时，应分别报告两个事实；Verifier 错误不应触发重新运动。
 
 ## 7. 常见问题与诊断顺序
 
