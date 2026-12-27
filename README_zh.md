@@ -35,7 +35,7 @@
 
 PhyAgentOS 把具身智能系统分成智能体编排层（Agentic Orchestration Layer）和物理执行层（Physical Execution Layer）。上层负责理解指令、规划任务和调用工具，下层负责管理技能、运行仿真和驱动机器人。本仓库提供内置 Agent、命令行工具和技能运行管理能力。
 
-🔥**当前为 `v2.0.0.pre` 预览版，近期会继续完善并发布 `v2.0.0` 正式版。** 在无需 RSI 或任务调优的前提下即可用纯 VLM 直接驱动物理执行层，在同等零调优的 LIBERO-Spatial 横向对比中，相比旧版与其他插件宿主成功率高出 13–20 个百分点，执行步数更短。
+🔥**当前为 `v2.0.0.pre` 预览版，近期会继续完善并发布 `v2.0.0` 正式版。** 在无需 RSI 或任务调优的前提下即可用纯 VLM 直接驱动物理执行层，在同等零调优的 LIBERO-Spatial 横向对比中，相比旧版与其他插件宿主成功率高出 13–20 个百分点，执行步数更短。当前预览版的已知不足、历史动态以及 `v1.2.0` 稳定版的使用方式见[版本动态与 v1.x 说明](docs/releases_zh.md)和[更新日志](CHANGELOG.md)。
 
 > 具体的机器人 Skill、Node、模型权重和仿真资产单独分发，可以在 [Skill Hub](https://paos-platform-web.dev.x-era.com/#/catalog) 浏览和获取。
 
@@ -230,6 +230,7 @@ paos forge-node verify <skill-name> <node-id>
 | 在 robot-control-sim 中替换机械臂 | [Piper X 二次开发 demo](docs/user_development_guide/PIPER_X_DEMO_zh.md) |
 | Core 源码开发与测试 | [Core 开发者手册](docs/zh/03-developer-manual.md) |
 | 评测结果与口径 | [Benchmark 文档](docs/benchmarks.md) |
+| 版本动态、v2.0 预览说明与 v1.x 使用 | [版本说明](docs/releases_zh.md) · [CHANGELOG](CHANGELOG.md) |
 | 全部文档目录 | [文档索引](docs/README_zh.md) |
 
 ## 9. 参与贡献

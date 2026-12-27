@@ -18,6 +18,7 @@ an extension mode in the [TrackB overview](user_development_guide/track_b/README
 
 ## Focused manuals
 
+- [Release notes, news, and v1.x usage](releases.md): `v2.0.0` preview status and limitations, earlier news and release highlights, and how to use `v1.2.0` (paired with [CHANGELOG](../CHANGELOG.md)).
 - [MuJoCo Quickstart](quickstart-mujoco.md): simulation setup, joint and end-effector control, and shutdown recovery.
 - [FAQ](FAQ.md): Resource Registry downloads, configuration examples, and runtime recovery.
 - Choose policy profiles for RoboTwin, LIBERO and CALVIN, use the RoboDojo π0.5 developer package, and look up evaluation protocols and results. [Benchmark Skill guide](benchmarks.md#benchmark-skills)

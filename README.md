@@ -35,7 +35,7 @@
 
 PhyAgentOS splits embodied systems into the Agentic Orchestration Layer and the Physical Execution Layer. The upper layer handles instructions, planning, and tool use. The lower layer manages skills, simulation, and robots.
 
-This repository ships the built-in Agent, CLI, and skill runtime management. This is the `v2.0.0.pre1` preview release ahead of `v2.0.0`. The upgraded built-in Agent enables local coding and image verification by default, driving the Physical Execution Layer directly with a general-purpose VLM without RSI or task-specific tuning, outperforming the legacy Agent and external plugin hosts by 13–20 percentage points with fewer steps and zero external timeouts in matched zero-tuning LIBERO-Spatial comparisons.
+This repository ships the built-in Agent, CLI, and skill runtime management. This is the `v2.0.0.pre1` preview release ahead of `v2.0.0`. The upgraded built-in Agent enables local coding and image verification by default, driving the Physical Execution Layer directly with a general-purpose VLM without RSI or task-specific tuning, outperforming the legacy Agent and external plugin hosts by 13–20 percentage points with fewer steps and zero external timeouts in matched zero-tuning LIBERO-Spatial comparisons. See [release notes and v1.x usage](docs/releases.md) and [CHANGELOG](CHANGELOG.md) for current preview limitations, earlier news, and how to stay on `v1.2.0`.
 
 > [!NOTE]
 > Concrete robot Skills, Nodes, model weights, and simulation assets are distributed separately and can be browsed in [Skill Hub](https://paos-platform-web.dev.x-era.com/#/catalog).
@@ -231,6 +231,7 @@ paos forge-node verify <skill-name> <node-id>
 | Replace the arm in robot-control-sim | [Piper X demo](docs/user_development_guide/PIPER_X_DEMO.md) |
 | Core development and tests | [Core developer manual](docs/en/03-developer-manual.md) |
 | Benchmark results and evaluation context | [Benchmark docs](docs/benchmarks.md) |
+| Release notes, preview limits, and v1.x usage | [Release notes](docs/releases.md) · [CHANGELOG](CHANGELOG.md) |
 | Full documentation index | [Documentation index](docs/README.md) |
 
 ## 9. Contributing

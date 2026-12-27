@@ -18,6 +18,7 @@
 
 ## 专题手册
 
+- [版本动态与 v1.x 使用指南](releases_zh.md)：`v2.0.0` 预览版定位与不足、历史 News / 版本亮点，以及继续使用 `v1.2.0` 的安装方式（配合 [CHANGELOG](../CHANGELOG.md)）。
 - [MuJoCo Quickstart](quickstart-mujoco_zh.md)：安装仿真 Skill、控制关节与末端位姿，以及停止与恢复。
 - [FAQ](FAQ_zh.md)：资源服务、配置示例与运行恢复。
 - 选择 RoboTwin、LIBERO、CALVIN 的策略配置，使用 RoboDojo π0.5 开发包，查阅评测口径与历史结果。[Benchmark Skill 指南](benchmarks.md#benchmark-skills)
