@@ -72,6 +72,10 @@ class ForgeApprovalDeniedError(RuntimeError):
     """The Host approval channel denied or failed the physical dispatch."""
 
 
+class ForgeStartSupersededError(ForgeApprovalDeniedError):
+    """A user message invalidated this proposal before registration."""
+
+
 @dataclass(frozen=True)
 class ForgeMutationApprovalRequest:
     """The exact frozen target a Host approval channel is asked to approve."""
@@ -337,6 +341,8 @@ class ForgeAgentOperations:
             decision = self.approval(request)
             if inspect.isawaitable(decision):
                 decision = await decision
+        except ForgeStartSupersededError:
+            raise
         except Exception as exc:
             raise ForgeApprovalDeniedError(
                 f"Host approval failed before physical dispatch: {type(exc).__name__}: {exc}"
@@ -863,6 +869,7 @@ def build_forge_agent_operations(
     runtime_session_ids: MutableSet[str] | None = None,
     runtime_task_binding_ids: MutableSet[str] | None = None,
     control_guard: Callable[[], Awaitable[None]] | None = None,
+    start_guard: Callable[[], None] | None = None,
     origin_session_key: str | None = None,
     allow_unowned_tasks: bool = False,
     approval: ApprovalHandler | None = None,
@@ -909,6 +916,7 @@ def build_forge_agent_operations(
         runtime_session_ids=runtime_session_ids,
         runtime_task_binding_ids=runtime_task_binding_ids,
         control_guard=control_guard,
+        start_guard=start_guard,
     )
     return ForgeAgentOperations(
         coordinator,
@@ -1249,6 +1257,19 @@ def _error_result(
 ) -> ForgeToolResult:
     details: dict[str, Any] = {"tool": tool.name, "operation": tool.operation}
     task_id = arguments.get("task_id")
+    if isinstance(error, ForgeStartSupersededError):
+        # A blocked proposal has no execution. Do not attribute a previous
+        # invocation or its result to the current call.
+        return _result(
+            f"{arguments.get('tool_id')} was not started because the user updated the plan. "
+            "If revising this proposal, keep all unchanged arguments, including nested fields.",
+            is_error=True,
+            error="steering_superseded",
+            rejected_before_dispatch=True,
+            task_id=task_id,
+            tool_id=arguments.get("tool_id"),
+            **details,
+        )
     task: AgentTaskRecord | None = None
     if isinstance(task_id, str) and task_id:
         details["task_id"] = task_id
@@ -1258,7 +1279,7 @@ def _error_result(
                 details["task"] = _task_payload(task)
             except Exception:
                 task = None
-    if task is not None:
+    if task is not None and not isinstance(error, (ForgeApprovalDeniedError, ForgeApprovalRequiredError)):
         semantics = {"query"} if tool.operation == "tool_query" else {"action", "session"}
         executions = [item for item in task.execution_records if item.semantics in semantics]
         if executions:
@@ -1316,11 +1337,7 @@ def _error_result(
     else:
         details.update(error="host_exception", message=str(error), error_type=type(error).__name__)
         message = f"Forge {tool.operation} failed before a result was available: {error}"
-    return ForgeToolResult(
-        content=[{"type": "text", "text": message}],
-        is_error=True,
-        details=details,
-    )
+    return _result(message, is_error=True, **details)
 
 
 def _result(text: str, *, is_error: bool, **details: Any) -> ForgeToolResult:

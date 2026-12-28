@@ -148,13 +148,15 @@ export interface AgentOptions {
 
 class PendingMessageQueue {
 	private messages: AgentMessage[] = [];
+	readonly grouped = new WeakSet<AgentMessage>();
 	public mode: QueueMode;
 
 	constructor(mode: QueueMode) {
 		this.mode = mode;
 	}
 
-	enqueue(message: AgentMessage): void {
+	enqueue(message: AgentMessage, grouped = false): void {
+		if (grouped) this.grouped.add(message);
 		this.messages.push(message);
 	}
 
@@ -165,17 +167,19 @@ class PendingMessageQueue {
 	peek(): AgentMessage[] {
 		if (this.mode === "all") return this.messages.slice();
 		const first = this.messages[0];
+		if (first && this.grouped.has(first)) return this.messages.filter((m) => this.grouped.has(m));
 		return first ? [first] : [];
 	}
 
 	drain(): AgentMessage[] {
 		const drained = this.peek();
-		this.messages = this.messages.slice(drained.length);
+		if (drained.length > 1 && drained.length < this.messages.length) this.clear(new Set(drained));
+		else this.messages = this.messages.slice(drained.length);
 		return drained;
 	}
 
-	clear(): void {
-		this.messages = [];
+	clear(selected?: ReadonlySet<AgentMessage>): void {
+		this.messages = selected ? this.messages.filter((m) => !selected.has(m)) : [];
 	}
 }
 
@@ -305,8 +309,17 @@ export class Agent {
 	}
 
 	/** Queue a message to be injected after the current assistant turn finishes. */
-	steer(message: AgentMessage): void {
-		this.steeringQueue.enqueue(message);
+	steer(message: AgentMessage, grouped = false): void {
+		this.steeringQueue.enqueue(message, grouped);
+	}
+
+	/** Batched inputs are provisional until the request projection accepts them. */
+	isProvisionalSteering(message: AgentMessage): boolean {
+		return this.steeringQueue.grouped.has(message);
+	}
+
+	finishSteering(message: AgentMessage): boolean {
+		return this.steeringQueue.grouped.delete(message);
 	}
 
 	/** Queue a message to run only after the agent would otherwise stop. */
@@ -314,9 +327,9 @@ export class Agent {
 		this.followUpQueue.enqueue(message);
 	}
 
-	/** Remove all queued steering messages. */
-	clearSteeringQueue(): void {
-		this.steeringQueue.clear();
+	/** Remove selected steering messages, or clear the entire steering queue. */
+	clearSteeringQueue(selected?: ReadonlySet<AgentMessage>): void {
+		this.steeringQueue.clear(selected);
 	}
 
 	/** Remove all queued follow-up messages. */

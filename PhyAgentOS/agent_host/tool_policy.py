@@ -19,7 +19,10 @@ from PhyAgentOS.agent_host.image_tool import (
 )
 from PhyAgentOS.agent_host.protocol import text_content
 from PhyAgentOS.agent_host.skill_tools import SkillToolset
-from PhyAgentOS.forge.agent_operations import build_forge_agent_operations
+from PhyAgentOS.forge.agent_operations import (
+    ForgeStartSupersededError,
+    build_forge_agent_operations,
+)
 from PhyAgentOS.forge.agent_tools import ForgeQueryTool, ForgeQueryTools, ForgeToolResult
 
 MUTATING_SKILL_TOOLS = {
@@ -131,6 +134,7 @@ class ToolPolicy:
         self._runtime_provider = runtime_provider
         self._skill_toolset = skill_toolset
         self._approval = approval
+        self.steering_blocked = False
         self._catalog = catalog
         self._conversation_id = conversation_id
         self._task_workspace = (
@@ -428,6 +432,7 @@ class ToolPolicy:
                 ),
                 origin_session_key=self._conversation_id,
                 control_guard=self._verify_control_runtime,
+                start_guard=self._check_steering,
                 approval=(
                     self._forge_approval if self._approval is not None else None
                 ),
@@ -783,6 +788,10 @@ class ToolPolicy:
             details=details,
         )
 
+    def _check_steering(self) -> None:
+        if self.steering_blocked:
+            raise ForgeStartSupersededError
+
     async def _forge_approval(self, request: Any) -> ApprovalDecision:
         """Ask the Host channel, then recheck the live runtime before permission.
 
@@ -792,9 +801,8 @@ class ToolPolicy:
         if self._approval is None:
             return ApprovalDecision(False, "no Host approval channel")
         decision = await self._approve(request)
-        if not decision.approved:
-            return decision
-        binding_error = await self._live_runtime_binding_error()
+        binding_error = await self._live_runtime_binding_error() if decision.approved else None
+        self._check_steering()
         if binding_error is not None:
             text, _details = binding_error
             return ApprovalDecision(
@@ -806,14 +814,17 @@ class ToolPolicy:
 
     async def _approve(self, request: Any) -> ApprovalDecision:
         assert self._approval is not None
+        # A user update can arrive before this prompt or while we wait for its answer.
         try:
-            decision = self._approval.approve(request)
+            decision = None if self.steering_blocked else self._approval.approve(request)
             if inspect.isawaitable(decision):
                 decision = await decision
         except Exception as error:
-            return ApprovalDecision(
+            decision = ApprovalDecision(
                 False, f"approval channel failed: {type(error).__name__}: {error}"
             )
+        if self.steering_blocked:
+            return ApprovalDecision(False, "superseded by a user update")
         if isinstance(decision, bool):
             return ApprovalDecision(decision)
         if not isinstance(decision, ApprovalDecision):

@@ -461,6 +461,7 @@ class AgentTaskCoordinator:
         runtime_session_ids: MutableSet[str] | None = None,
         runtime_task_binding_ids: MutableSet[str] | None = None,
         control_guard: Callable[[], Awaitable[None]] | None = None,
+        start_guard: Callable[[], None] | None = None,
     ) -> None:
         self.workspace = Path(workspace).expanduser().resolve()
         self.client = client
@@ -473,6 +474,7 @@ class AgentTaskCoordinator:
         self.runtime_session_ids = runtime_session_ids
         self.runtime_task_binding_ids = runtime_task_binding_ids
         self.control_guard = control_guard
+        self.start_guard = start_guard
         self.last_reconciliation: Any | None = None
 
     async def create_task(
@@ -1281,6 +1283,10 @@ class AgentTaskCoordinator:
         def mutate(current: AgentTaskRecord) -> None:
             if current.cancellation_requested or current.status != AgentTaskStatus.EXECUTING:
                 raise AgentTaskError("task stopped accepting dispatch")
+            # Binding verification can yield after approval. Check synchronously
+            # at registration, never on a Query or an already recorded call.
+            if semantics in {"action", "session"} and self.start_guard is not None:
+                self.start_guard()
             if semantics == "action":
                 blocked = _blocked_actions(current)
                 if blocked:

@@ -58,6 +58,12 @@ class CoreUnavailableError(AgentHostError):
     """The Node Core exited or violated the Host/Core protocol."""
 
 
+@dataclass
+class _SteeringInput:
+    notify: Callable[[str, str], None]
+    status: str = "received"
+
+
 @dataclass(frozen=True)
 class RunResult:
     """The outcome of one user prompt."""
@@ -158,6 +164,8 @@ class AgentHost:
         # Steering and abort only write to the active run and do not take this lock.
         self._core_lock = asyncio.Lock()
         self._active_run_id: str | None = None
+        self._steering_receipts = False
+        self._inputs: dict[str, _SteeringInput] = {}
         self._starting_run = False
         self._active_tool_task: asyncio.Task[None] | None = None
         if tool_policy is None:
@@ -352,9 +360,16 @@ class AgentHost:
                     await self.cancel_owned_task(reason="run_interrupted")
                 raise
             finally:
-                self._active_run_id = None
-                self._starting_run = False
-                self._interrupting = False
+                try:
+                    for input_id in self._inputs:
+                        self._update_input(input_id, "unconfirmed")
+                finally:
+                    # The terminal can disconnect while receiving a final receipt.
+                    self._inputs.clear()
+                    self.tool_policy.steering_blocked = False
+                    self._active_run_id = None
+                    self._starting_run = False
+                    self._interrupting = False
 
     async def _receive_run(
         self,
@@ -383,6 +398,10 @@ class AgentHost:
                 incoming = validate_core_message(incoming)
                 message_type = incoming["type"]
                 event_run_id = incoming.get("run_id")
+                if message_type == "input_status":
+                    if event_run_id == run_id:
+                        self._update_input(incoming["input_id"], incoming["status"], incoming.get("message"))
+                    continue
                 if event_run_id is not None and event_run_id != run_id:
                     raise ProtocolError(
                         f"Core message {message_type!r} belongs to run "
@@ -475,29 +494,69 @@ class AgentHost:
                 str(error),
             )
 
-    async def steer(self, text: str) -> bool:
-        """Queue a steering message on the active run."""
-        return await self._send_active_input("steer", text)
+    async def steer(
+        self, text: str, *, on_status: Callable[[str, str], None] | None = None,
+    ) -> bool:
+        """Return whether the correction was sent. Optional receipts track delivery."""
+        if on_status is None:
+            return await self._send_active_input("steer", text)
+
+        input_id = uuid.uuid4().hex
+        if self._active_run_id is None and not self._starting_run:
+            on_status(input_id, "unconfirmed")
+            return False
+
+        self._inputs[input_id] = _SteeringInput(on_status)
+        return await self._send_active_input("steer", text, input_id)
 
     async def follow_up(self, text: str) -> bool:
         """Queue a follow-up message on the active run."""
         return await self._send_active_input("follow_up", text)
 
-    async def _send_active_input(self, message_type: str, text: str) -> bool:
+    async def _send_active_input(
+        self, message_type: str, text: str, input_id: str | None = None,
+    ) -> bool:
         if self._active_run_id is None or self._transport is None:
+            if input_id is not None:
+                self._update_input(input_id, "unconfirmed")
             return False
+        if input_id is not None:
+            self._update_input(input_id, "received")
+            if not self._steering_receipts:
+                self._update_input(input_id, "unsupported")
+                return False
         payload = {
             "type": message_type,
             "run_id": self._active_run_id,
             "message": user_message(text, timestamp=time.time()),
         }
+        if input_id is not None:
+            payload["input_id"] = input_id
         validate_steer_message(payload)
         try:
             await self._transport.send(payload)
             return True
         except (WorkerError, ProtocolError):
-            await self._drop_core()
+            if input_id is None:
+                await self._drop_core()
+            else:
+                self._update_input(input_id, "unconfirmed")
             return False
+
+    def _update_input(self, input_id: str, status: str, message: dict[str, Any] | None = None) -> None:
+        item = self._inputs.get(input_id)
+        # Only an applied input can subsequently disappear from a request.
+        expected = "applied" if status == "invalidated" else "received"
+        if item is None or item.status != expected:
+            return
+        if status == "applied" and message is not None:
+            self.conversation.append(message)
+            self.store.save(self.conversation)
+        item.status = status
+        # Keep earlier proposals blocked until every update has been applied.
+        self.tool_policy.steering_blocked = any(i.status != "applied" for i in self._inputs.values())
+        self._append_audit("input_status", run_id=self._active_run_id, input_id=input_id, status=status)
+        item.notify(input_id, status)
 
     async def pause(self) -> bool:
         """Interrupt only the model. Keep this conversation's Forge task resumable."""
@@ -715,6 +774,7 @@ class AgentHost:
                 raise CoreUnavailableError(
                     f"agent Core sent {ready['type']!r} instead of ready"
                 )
+            self._steering_receipts = ready.get("steering_receipts", False)
             open_message = self._open_message(migration=migration)
             validate_open_message(open_message)
             await transport.send(open_message)

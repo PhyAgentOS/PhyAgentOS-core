@@ -419,9 +419,9 @@ export class AgentSession {
 	private _resolveIdleWait: (() => void) | undefined;
 
 	/** Tracks pending steering messages for UI display. Removed when delivered. */
-	private _steeringMessages: string[] = [];
+	private readonly _steeringMessages = new Map<AgentMessage, string>();
 	/** Tracks pending follow-up messages for UI display. Removed when delivered. */
-	private _followUpMessages: string[] = [];
+	private readonly _followUpMessages = new Map<AgentMessage, string>();
 	/** Queued user messages whose images are normalized when they are delivered. */
 	private _queuedMessagesWithImages = new WeakSet<AgentMessage>();
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
@@ -852,9 +852,12 @@ export class AgentSession {
 			this._failedResponse = undefined;
 			const prepare = async () => {
 				const projection = this.sessionManager.buildSessionProjection();
+				// The projection is built from durable history. Include only the
+				// provisional messages drained for this request, not future inputs.
+				const pending = request.context.messages.filter((m) => this.agent.isProvisionalSteering(m));
 				const canonicalContext = {
 					...request.context,
-					messages: projection.messages,
+					messages: pending.length ? [...projection.messages, ...pending] : projection.messages,
 					// Messages declare the provider-visible loadout; context.tools keeps executable implementations.
 					tools: this.agent.state.tools.slice(),
 				};
@@ -1106,8 +1109,8 @@ export class AgentSession {
 	private _emitQueueUpdate(): void {
 		this._emit({
 			type: "queue_update",
-			steering: [...this._steeringMessages],
-			followUp: [...this._followUpMessages],
+			steering: this.getSteeringMessages(),
+			followUp: this.getFollowUpMessages(),
 		});
 	}
 
@@ -1182,19 +1185,9 @@ export class AgentSession {
 		// This ensures the UI sees the updated queue state
 		if (event.type === "message_start" && event.message.role === "user") {
 			this._overflowRecoveryAttempted = false;
-			const messageText = contentText(event.message.content, "");
-			// Check steering queue first
-			const steeringIndex = this._steeringMessages.indexOf(messageText);
-			if (steeringIndex !== -1) {
-				this._steeringMessages.splice(steeringIndex, 1);
+			// Text is not an identity. Equal messages can belong to different queues.
+			if (this._steeringMessages.delete(event.message) || this._followUpMessages.delete(event.message)) {
 				this._emitQueueUpdate();
-			} else {
-				// Check follow-up queue
-				const followUpIndex = this._followUpMessages.indexOf(messageText);
-				if (followUpIndex !== -1) {
-					this._followUpMessages.splice(followUpIndex, 1);
-					this._emitQueueUpdate();
-				}
 			}
 			// Normalize queued images at delivery, before events and persistence see the message,
 			// so they get the same resize as idle prompts with the current model's limits (#11738).
@@ -1210,6 +1203,9 @@ export class AgentSession {
 
 		// Handle session persistence
 		if (event.type === "message_end") {
+			// Context extensions may still exclude this input. Persist it only
+			// when the caller confirms the actual request, after those hooks.
+			if (this.agent.isProvisionalSteering(event.message)) return;
 			let entryId: string | undefined;
 			// Check if this is a custom message from extensions
 			if (event.message.role === "custom") {
@@ -2338,6 +2334,7 @@ export class AgentSession {
 		images: ImageContent[] | undefined,
 		behavior: "steer" | "followUp",
 		source: InputSource,
+		onBatchInput?: (message: UserMessage) => void,
 	): Promise<QueuedInputDisposition> {
 		if (text.startsWith("/")) {
 			this._throwIfExtensionCommand(text);
@@ -2355,7 +2352,7 @@ export class AgentSession {
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
 		if (behavior === "steer") {
-			await this._queueSteer(expandedText, processedInput.images);
+			await this._queueSteer(expandedText, processedInput.images, onBatchInput);
 		} else {
 			await this._queueFollowUp(expandedText, processedInput.images);
 		}
@@ -2368,15 +2365,16 @@ export class AgentSession {
 	 * before the next LLM call.
 	 * Expands skill commands and prompt templates. Errors on extension commands.
 	 * @param images Optional image attachments to include with the message
-	 * @param options Input source; defaults to interactive
+	 * @param options Input source defaults to interactive. onBatchInput opts into
+	 * grouped delivery. The owner must commit or discard each provisional message.
 	 * @throws Error if text is an extension command
 	 */
 	async steer(
 		text: string,
 		images?: ImageContent[],
-		options?: { source?: InputSource },
+		options?: { source?: InputSource; onBatchInput?: (message: UserMessage) => void },
 	): Promise<QueuedInputDisposition> {
-		return this._queueUserInput(text, images, "steer", options?.source ?? "interactive");
+		return this._queueUserInput(text, images, "steer", options?.source ?? "interactive", options?.onBatchInput);
 	}
 
 	/**
@@ -2398,31 +2396,50 @@ export class AgentSession {
 	/**
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
-	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
-		this._steeringMessages.push(text);
-		this._emitQueueUpdate();
+	private async _queueSteer(
+		text: string, images?: ImageContent[], onBatchInput?: (message: UserMessage) => void,
+	): Promise<void> {
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
 		}
 		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
 		if (images?.length) this._queuedMessagesWithImages.add(message);
-		this.agent.steer(message);
+		onBatchInput?.(message);
+		this._steeringMessages.set(message, text);
+		this._emitQueueUpdate();
+		this.agent.steer(message, onBatchInput !== undefined);
 	}
 
 	/**
 	 * Internal: Queue a follow-up message (already expanded, no extension command check).
 	 */
 	private async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
-		this._followUpMessages.push(text);
-		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
 		}
 		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
 		if (images?.length) this._queuedMessagesWithImages.add(message);
+		this._followUpMessages.set(message, text);
+		this._emitQueueUpdate();
 		this.agent.followUp(message);
+	}
+
+	commitSteering(message: UserMessage): void {
+		if (!this.agent.finishSteering(message)) return;
+		this._entryIdsByMessage.set(message, this.sessionManager.appendMessage(message));
+	}
+
+	/** Withdraw only unconsumed corrections owned by the caller. */
+	discardSteering(messages: ReadonlySet<AgentMessage>): void {
+		this.agent.clearSteeringQueue(messages);
+		for (const message of messages) {
+			this.agent.finishSteering(message);
+			this._steeringMessages.delete(message);
+		}
+		this.agent.state.messages = this.agent.state.messages.filter((m) => !messages.has(m));
+		this._emitQueueUpdate();
 	}
 
 	/** Replace a queued user message's images in place with normalized ones, appending hints to its text. */
@@ -2578,10 +2595,10 @@ export class AgentSession {
 	 * @returns Object with steering and followUp arrays
 	 */
 	clearQueue(): { steering: string[]; followUp: string[] } {
-		const steering = [...this._steeringMessages];
-		const followUp = [...this._followUpMessages];
-		this._steeringMessages = [];
-		this._followUpMessages = [];
+		const steering = [...this._steeringMessages.values()];
+		const followUp = [...this._followUpMessages.values()];
+		this._steeringMessages.clear();
+		this._followUpMessages.clear();
 		this.agent.clearAllQueues();
 		this._emitQueueUpdate();
 		return { steering, followUp };
@@ -2589,17 +2606,17 @@ export class AgentSession {
 
 	/** Number of pending messages (includes both steering and follow-up) */
 	get pendingMessageCount(): number {
-		return this._steeringMessages.length + this._followUpMessages.length;
+		return this._steeringMessages.size + this._followUpMessages.size;
 	}
 
 	/** Get pending steering messages (read-only) */
 	getSteeringMessages(): readonly string[] {
-		return this._steeringMessages;
+		return [...this._steeringMessages.values()];
 	}
 
 	/** Get pending follow-up messages (read-only) */
 	getFollowUpMessages(): readonly string[] {
-		return this._followUpMessages;
+		return [...this._followUpMessages.values()];
 	}
 
 	get resourceLoader(): ResourceLoader {

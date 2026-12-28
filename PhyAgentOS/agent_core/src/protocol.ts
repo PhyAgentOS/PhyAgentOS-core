@@ -137,6 +137,7 @@ export interface PromptMessage {
 export interface SteerMessage {
 	type: "steer";
 	run_id: string;
+	input_id?: string;
 	message: UserMessage;
 }
 
@@ -224,7 +225,17 @@ export type IncomingMessage =
 export interface ReadyWireMessage {
 	type: "ready";
 	protocol_version: number;
+	steering_receipts?: boolean;
 }
+
+export type InputStatusWireMessage = {
+	type: "input_status";
+	run_id: string;
+	input_id: string;
+} & (
+	| { status: "applied"; message: UserMessage }
+	| { status: "rejected" | "handled" | "invalidated" }
+);
 
 export interface OpenedWireMessage {
 	type: "opened";
@@ -342,6 +353,7 @@ export interface ErrorWireMessage {
 
 export type OutgoingMessage =
 	| ReadyWireMessage
+	| InputStatusWireMessage
 	| OpenedWireMessage
 	| TextDeltaWireMessage
 	| ThinkingDeltaWireMessage
@@ -382,8 +394,16 @@ export function decodeIncomingMessage(
 			return validateOpen(parsed);
 		case "prompt":
 			return validatePrompt(parsed);
-		case "steer":
-			return { type: "steer", run_id: requiredString(parsed, "run_id"), message: validatePromptUser(parsed) };
+		case "steer": {
+			const inputId = parsed.input_id === undefined ? undefined : requiredString(parsed, "input_id");
+			if (inputId?.trim() === "") throw new ProtocolError("input_id must not be blank");
+			return {
+				type: "steer",
+				run_id: requiredString(parsed, "run_id"),
+				message: validatePromptUser(parsed),
+				...(inputId === undefined ? {} : { input_id: inputId }),
+			};
+		}
 		case "follow_up":
 			return { type: "follow_up", run_id: requiredString(parsed, "run_id"), message: validatePromptUser(parsed) };
 		case "compact":
