@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -eu
+root="$(dirname "$(readlink -f "$0")")"
+exec "${DISTANCE_PYTHON:?Set DISTANCE_PYTHON to the absolute Python executable}" -B "$root/provider.py"

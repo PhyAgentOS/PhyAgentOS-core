@@ -24,6 +24,7 @@ an extension mode in the [TrackB overview](user_development_guide/track_b/README
 - Choose policy profiles for RoboTwin, LIBERO and CALVIN, use the RoboDojo π0.5 developer package, and look up evaluation protocols and results. [Benchmark Skill guide](benchmarks.md#benchmark-skills)
 - [Operations Manual](user_manual/README.md): preflight checklist, startup order, reconciliation, cancellation, restart recovery, backup, and failure layers.
 - [Docker Deployment Guide](user_manual/DOCKER.md): Docker image for the `paos` Forge/Skill CLI.
+- [Skill ecosystem guide](user_development_guide/skill_ecosystem/README.md) covers device and policy integration, packaging, profiles and local validation.
 - [Bundle and Tool Integration Reference](user_development_guide/README.md): ToolSpec and manifest-v2 examples, startup hooks, Bundle packaging, the local loop, and conformance checks.
 - [Forge Tool API Integration Contract](forge/README.md): Query/Action/Session, ToolInvocation, evidence, and Skill Runtime contracts.
 - [TrackB framework guide](user_development_guide/track_b/README.md).

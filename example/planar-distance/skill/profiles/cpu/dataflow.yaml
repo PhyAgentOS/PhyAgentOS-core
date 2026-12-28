@@ -1,0 +1,14 @@
+nodes:
+  - id: gateway
+    path: ${FORGE_RUNTIME_BIN}/gateway
+    args: --config gateway.yaml
+    inputs:
+      tick: dora/timer/millis/50
+      geometry_in: {source: geometry/tool_out, queue_size: 32}
+    outputs: [tool_response, geometry_out]
+  - id: geometry
+    path: ${FORGE_RUNTIME_BIN}/distance_query
+    inputs:
+      tick: dora/timer/millis/100
+      tool_in: {source: gateway/geometry_out, queue_size: 32}
+    outputs: [tool_out]
