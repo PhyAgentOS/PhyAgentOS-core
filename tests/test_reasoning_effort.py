@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from httpx import RemoteProtocolError
 from litellm.utils import get_optional_params
 
 from PhyAgentOS.config.schema import Config
@@ -280,6 +281,31 @@ async def test_redacted_transient_error_still_retries(monkeypatch):
         assert transport.await_count == 2
     finally:
         await provider._client.close()
+
+
+@pytest.mark.parametrize(
+    "error,attempts,finish_reason",
+    [
+        (RemoteProtocolError("Server disconnected without sending a response."), 2, "stop"),
+        (RuntimeError("401 Unauthorized"), 1, "error"),
+    ],
+)
+async def test_codex_retries_protocol_disconnects(monkeypatch, error, attempts, finish_reason):
+    from PhyAgentOS.providers import openai_codex_provider
+
+    monkeypatch.setattr(
+        openai_codex_provider, "get_codex_token",
+        lambda: SimpleNamespace(account_id="test", access="test"),
+    )
+    request = AsyncMock(side_effect=[error, ("ok", [], "stop")])
+    monkeypatch.setattr(openai_codex_provider, "_request_codex", request)
+    provider = openai_codex_provider.OpenAICodexProvider()
+    monkeypatch.setattr(provider, "_CHAT_RETRY_DELAYS", (0,))
+
+    response = await provider.chat_with_retry([])
+
+    assert response.finish_reason == finish_reason
+    assert request.await_count == attempts
 
 
 def test_azure_none_uses_model_default():

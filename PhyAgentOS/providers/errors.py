@@ -2,6 +2,8 @@
 
 import re
 
+from httpx import RemoteProtocolError
+
 
 def describe_provider_error(error: object) -> str:
     text = f"{type(error).__name__} {error}".lower()
@@ -16,7 +18,7 @@ def describe_provider_error(error: object) -> str:
         )
     ) or re.search(r"\b(?:401|403)\b", text):
         return "Authentication failed; configure credentials or run provider login."
-    if any(
+    if isinstance(error, RemoteProtocolError) or any(
         marker in text
         for marker in (
             "connection",
