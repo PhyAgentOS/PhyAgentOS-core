@@ -223,7 +223,11 @@ class ForgeObservationCollector:
             state = None
         return ObservationSnapshot(
             captured_at=utc_now(),
-            images=dict(self._latest_images),
+            images={
+                source: image
+                for source, image in self._latest_images.items()
+                if terminal_observed_at is None or image.received_at >= terminal_observed_at
+            },
             state=state,
         )
 

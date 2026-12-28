@@ -87,6 +87,23 @@ class ForgeObservationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(collector.errors)
         self.assertIsNone((await collector.latest_snapshot()).state)
 
+    async def test_after_excludes_only_stale_optional_images(self) -> None:
+        collector = ForgeObservationCollector(
+            "http://gateway", required_image_sources=[], max_artifact_bytes=1024
+        )
+        await collector._handle_image_message(image_message(1, source="front"))
+        await collector._handle_image_message(image_message(2, source="wrist"))
+        before = await collector.wait_for_before(0.1)
+        terminal = utc_now()
+        await collector._handle_image_message(image_message(3, source="wrist"))
+
+        after = await collector.wait_for_after(
+            before, terminal_observed_at=terminal, timeout_s=0.1
+        )
+        self.assertEqual(set(after.images), {"wrist"})
+        self.assertEqual(after.images["wrist"].sequence, 3)
+        self.assertEqual(set((await collector.latest_snapshot()).images), {"front", "wrist"})
+
     async def test_stale_optional_state_is_not_labeled_as_after_evidence(self) -> None:
         await self.collector._handle_image_message(image_message(1))
         await self.collector._handle_state_message(json.dumps({"joint": [0]}))
