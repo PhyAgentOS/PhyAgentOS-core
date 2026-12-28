@@ -1,0 +1,33 @@
+manifest_version: 2
+name: planar-distance
+version: 0.1.0
+description: Calculate planar distance from two offsets in metres.
+skill_document: SKILL.md
+gateway_url: http://127.0.0.1:19853
+required_tools: [geometry.distance]
+profiles:
+  cpu:
+    dataflow: profiles/cpu/dataflow.yaml
+    startup_timeout_s: 60
+    required_binaries: [gateway, distance_query]
+    required_assets: [profiles/cpu/gateway.yaml]
+    required_environment: [DISTANCE_PYTHON]
+artifacts:
+  resolver: local
+  nodes:
+    gateway:
+      artifact_id: gateway-1.1.0-linux-x86_64
+      version: 1.1.0
+      platform: linux
+      arch: x86_64
+      artifact_type: executable_tar_gz
+      entrypoint: gateway
+      sha256: bb42c141b299a854fed2ff31f20be5b83551c7c47a30bce06fccd717da202387
+    planar:
+      artifact_id: distance-query-0.1.0-linux-x86_64
+      version: 0.1.0
+      platform: linux
+      arch: x86_64
+      artifact_type: directory_tar_gz
+      entrypoint: distance_query
+      sha256: d6135aa8399182bf768462f0865b16a87c9e91f24645d0ec2265b77cf858dde1

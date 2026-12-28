@@ -1,0 +1,38 @@
+host: 127.0.0.1
+port: 19853
+joint_order: []
+image_input_ids: []
+readiness:
+  require_proprio_state: false
+  require_images: false
+tools:
+  enabled: true
+  lease_ttl_ms: 15000
+  invoke_timeout_ms: 10000
+  request_input_id: tool_request
+  response_output_id: tool_response
+  providers:
+    - endpoint_id: geometry.planar
+      input_id: geometry_in
+      output_id: geometry_out
+  specs:
+    - tool_id: geometry.distance
+      implementation_id: geometry.euclidean
+      endpoint_id: geometry.planar
+      operation: distance
+      semantics: query
+      description: Compute the planar distance in metres from two signed offsets in the same frame.
+      readiness: []
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [dx_m, dy_m]
+        properties:
+          dx_m: {type: number, minimum: -10000, maximum: 10000}
+          dy_m: {type: number, minimum: -10000, maximum: 10000}
+      output_schema:
+        type: object
+        additionalProperties: false
+        required: [distance_m]
+        properties:
+          distance_m: {type: number, minimum: 0}

@@ -21,6 +21,7 @@ Forge 提供公共消息、接口和节点实现基础；Dora 承载进程与数
 | [公共协议与重要节点类型](PROTOCOLS_zh.md) | Robot/Sensor/Policy/Motion 消息、端口、单位及 Endpoint 契约 |
 | [Skill、Tool、Endpoint、Gateway 与 Runtime](RUNTIME_zh.md) | 理论关系与 robot-control-sim 0.1.2 的实际配置、路由、执行链 |
 | [Skill 开发手册](SKILL_DEVELOPMENT_zh.md) | 修改原 profile、新增 profile、独立 Node 开发三种模式的流程与难度 |
+| [Skill 生态开发指南](../skill_ecosystem/README_zh.md) | 从独立节点到完整 Skill 的实践、CPU 示例和验收模板 |
 
 只想接入现有节点支持的新机器人时，先阅读 Skill 开发手册的前两种模式，再跟随
 [Piper X demo](../PIPER_X_DEMO_zh.md)完成模型、配置和原生 Action 验收。

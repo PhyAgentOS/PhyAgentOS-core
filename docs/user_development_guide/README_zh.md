@@ -4,6 +4,8 @@
 
 > 版本：1.2.0
 
+从 [Skill 生态开发指南](skill_ecosystem/README_zh.md)进入完整的节点开发流程，或直接运行 [CPU 查询示例](../../example/planar-distance/README_zh.md)。
+
 选择开发模式及实施流程请使用 [TrackB Skill 开发手册](track_b/SKILL_DEVELOPMENT_zh.md)。本文集中维护 ToolSpec 示例、manifest v2 字段、启动 hook、打包与接口一致性检查细节。公开 HTTP 和生命周期语义以 [Forge Tool API 契约](../forge/README_zh.md)为准。
 
 **平台开放范围：** 外部贡献提交及已有登记仓库修改暂未开放，需等待审批服务完成并开放。当前登记与发布由管理员维护；可先进行本地开发验证。下文的平台发布步骤以相关流程开放为前提，详见[贡献指南](../../CONTRIBUTING_zh.md)。

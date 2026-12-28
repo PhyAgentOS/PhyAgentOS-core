@@ -225,6 +225,7 @@ paos forge-node verify <skill-name> <node-id>
 | Agent Core 构建与通信协议 | [Agent Core](PhyAgentOS/agent_core/README.md) · [Agent Model](PhyAgentOS/agent_model/README.md) |
 | 下载、配置与运行恢复 | [FAQ](docs/FAQ_zh.md) |
 | `paos` CLI 使用 | [用户手册](docs/zh/02-user-manual.md) |
+| 从零构建 Node、编排 Skill 与本地验收 | [Skill 生态开发指南](docs/user_development_guide/skill_ecosystem/README_zh.md) |
 | Skill 开发与机器人接入（Physical Execution Layer） | [Physical Execution 开发指南（原 TrackB）](docs/user_development_guide/track_b/README_zh.md) |
 | Physical Execution Layer 接口规范 | [Forge Tool API](docs/forge/README_zh.md) |
 | 在 robot-control-sim 中替换机械臂 | [Piper X 二次开发 demo](docs/user_development_guide/PIPER_X_DEMO_zh.md) |

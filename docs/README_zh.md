@@ -24,6 +24,7 @@
 - 选择 RoboTwin、LIBERO、CALVIN 的策略配置，使用 RoboDojo π0.5 开发包，查阅评测口径与历史结果。[Benchmark Skill 指南](benchmarks.md#benchmark-skills)
 - [运行手册](user_manual/README_zh.md)：上线前检查、启动顺序、核对、取消、重启恢复、备份与故障分层。
 - [Docker 部署指南](user_manual/DOCKER_zh.md)：`paos` Forge/Skill CLI 的 Docker 镜像。
+- [Skill 生态开发指南](user_development_guide/skill_ecosystem/README_zh.md)涵盖设备与策略接入、依赖交付、多配置编排和本地验证。
 - [Bundle 与 Tool 接入参考](user_development_guide/README_zh.md)：ToolSpec 与 manifest v2 示例、启动 hook、Bundle 打包、本地闭环及接口一致性检查。
 - [Forge Tool API 接入契约](forge/README_zh.md)：Query/Action/Session、ToolInvocation、证据与 Skill Runtime 契约。
 - [TrackB 框架说明](user_development_guide/track_b/README_zh.md)。

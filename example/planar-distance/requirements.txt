@@ -1,0 +1,9 @@
+# Linux x86_64 · CPython 3.11 · Forge 1.x
+PhyAgentOS-ai==1.2.0
+dora-rs==0.4.1
+dora-rs-cli==0.4.1
+forge-msgs==1.3.1
+forge-tool[dora]==1.0.1
+numpy==1.26.4
+pyarrow==19.0.1
+PyYAML==6.0.5

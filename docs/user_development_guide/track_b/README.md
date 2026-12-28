@@ -21,6 +21,7 @@ PhyAgentOS Core organizes deployment and task workflows through Skills and invok
 | [Protocols and important Node types](PROTOCOLS.md) | Robot/Sensor/Policy/Motion messages, ports, units and Endpoint contracts |
 | [Skill, Tool, Endpoint, Gateway and Runtime](RUNTIME.md) | Logical relationships and robot-control-sim 0.1.2 configuration, routing and execution |
 | [Skill development manual](SKILL_DEVELOPMENT.md) | Procedures and difficulty for configuration changes, new profiles and independent Node development |
+| [Skill ecosystem guide](../skill_ecosystem/README.md) | Build a Node and a Skill with a CPU example and validation templates |
 
 To integrate another robot already supported by existing Nodes, read the first two development modes,
 then follow the [Piper X demo](../PIPER_X_DEMO.md) for model/configuration work and native Action validation.

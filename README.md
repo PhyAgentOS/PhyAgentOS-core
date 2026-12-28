@@ -226,6 +226,7 @@ paos forge-node verify <skill-name> <node-id>
 | Agent Core build and protocol | [Agent Core](PhyAgentOS/agent_core/README.md) · [Agent Model](PhyAgentOS/agent_model/README.md) |
 | Downloads, configuration, and recovery | [FAQ](docs/FAQ.md) |
 | `paos` CLI usage | [User manual](docs/en/02-user-manual.md) |
+| Build a Node, compose a Skill and test it locally | [Skill ecosystem guide](docs/user_development_guide/skill_ecosystem/README.md) |
 | Skill development and robot integration (Physical Execution Layer) | [Physical Execution guide (formerly TrackB)](docs/user_development_guide/track_b/README.md) |
 | Physical Execution Layer API specification | [Forge Tool API](docs/forge/README.md) |
 | Replace the arm in robot-control-sim | [Piper X demo](docs/user_development_guide/PIPER_X_DEMO.md) |

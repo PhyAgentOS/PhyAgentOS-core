@@ -4,6 +4,8 @@
 
 > Version: 1.2.0
 
+Follow the [Skill ecosystem guide](skill_ecosystem/README.md) to build a Node or start with the [CPU Query example](../../example/planar-distance/README.md).
+
 Use the [TrackB Skill development manual](track_b/SKILL_DEVELOPMENT.md) to choose a development mode and follow its procedure. This reference owns ToolSpec examples, manifest-v2 fields, startup hooks, packaging and conformance details. Public HTTP and lifecycle semantics are defined in the [Forge Tool API contract](../forge/README.md).
 
 **Platform availability:** External resource submissions and changes to existing registered repositories are not yet open. They must wait for the approval service to be completed and opened. Current registration/publication is administrator-managed. Local development and validation can proceed; platform publication steps below are conditional on that workflow becoming available. See the [contribution guide](../../CONTRIBUTING.md).
