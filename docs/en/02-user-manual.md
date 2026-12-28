@@ -393,6 +393,16 @@ paos agent -m "Inspect the motion Tool context, move the gripper forward 5 cm, a
 paos gateway
 ```
 
+With an image-capable model, repeat `--attach-image` to include local images in a single
+`--message`. The model receives the images in command-line order with the message.
+The CLI accepts PNG, JPEG, GIF and WebP. When `tools.restrictToWorkspace` is enabled,
+each file must be inside the active workspace.
+
+```bash
+paos agent -m "Compare these two views of the workbench" \
+  --attach-image front.jpg --attach-image side.png
+```
+
 ## 5. Inspect Tool context
 
 Before a Tool call, use `forge_tool_context(tool_id)`. It returns the ToolSpec together with live
