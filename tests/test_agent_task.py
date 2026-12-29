@@ -449,3 +449,64 @@ async def test_replan_budget_is_enforced_on_the_same_task(tmp_path) -> None:
     assert final.status == AgentTaskStatus.FAILED
     assert len(final.revisions) == 1
     assert any("replan limit reached (0)" in item for item in final.evidence_errors)
+
+
+async def test_finalize_retry_preserves_pending_replan_after_restart(tmp_path) -> None:
+    verifier = RecoveryVerifier()
+    coordinator = _coordinator(tmp_path, verifier=verifier)
+    task = coordinator.create_task(
+        task_description="move forward",
+        verification=_contract("recovery"),
+    )
+    await coordinator.invoke_query(task.task_id, "motion.resolve_relative_pose", {})
+    first = await coordinator.finalize_task(task.task_id)
+    assert first.status == AgentTaskStatus.AWAITING_REPLAN
+    events = coordinator.store.events(task.task_id)
+
+    restarted = _coordinator(tmp_path, verifier=verifier)
+    retried = await restarted.finalize_task(task.task_id)
+
+    assert retried == first
+    assert verifier.calls == 1
+    assert restarted.store.events(task.task_id) == events
+
+
+async def test_finalize_retry_still_rejects_a_pending_action(tmp_path) -> None:
+    verifier = RecoveryVerifier()
+    coordinator = _coordinator(tmp_path, verifier=verifier)
+    task = coordinator.create_task(task_description="move", verification=_contract("recovery"))
+    accepted = await coordinator.start_action(task.task_id, "motion.move_pose", {})
+    invocation = accepted["data"]["invocation_id"]
+    coordinator.observe_action(task.task_id, invocation, {"ok": True, "data": {"phase": "unknown"}})
+    first = await coordinator.finalize_task(task.task_id)
+    assert first.status == AgentTaskStatus.AWAITING_REPLAN
+
+    # Recovery can discover that an invocation with unknown status is still running.
+    coordinator.observe_action(task.task_id, invocation, {"ok": True, "data": {"phase": "running"}})
+    with pytest.raises(AgentTaskError, match="non-terminal"):
+        await coordinator.finalize_task(task.task_id)
+    assert verifier.calls == 1
+
+
+async def test_finalize_retry_honors_cancellation_requested_during_verification(tmp_path) -> None:
+    class CancellingVerifier(RecoveryVerifier):
+        async def verify_agent_task(self, task, **kwargs):
+            await coordinator.cancel_task(task.task_id, reason="operator stop")
+            return await super().verify_agent_task(task, **kwargs)
+
+    verifier = CancellingVerifier()
+    coordinator = _coordinator(tmp_path, verifier=verifier)
+    task = coordinator.create_task(task_description="move", verification=_contract("recovery"))
+    accepted = await coordinator.start_action(task.task_id, "motion.move_pose", {})
+    coordinator.observe_action(
+        task.task_id,
+        accepted["data"]["invocation_id"],
+        {"ok": True, "data": {"phase": "succeeded"}},
+    )
+
+    await coordinator.finalize_task(task.task_id)
+    final = await coordinator.finalize_task(task.task_id)
+
+    assert final.cancellation_requested
+    assert final.status == AgentTaskStatus.FAILED
+    assert verifier.calls == 1
