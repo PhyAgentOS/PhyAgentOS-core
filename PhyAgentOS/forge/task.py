@@ -967,6 +967,10 @@ class AgentTaskCoordinator:
             )
         if not task.execution_records:
             raise AgentTaskError("cannot finalize an AgentTask without Tool executions")
+        # A retry must not reverify the same revision or extend its replan deadline.
+        # Cancellation requested during verification still needs finalization.
+        if task.status == AgentTaskStatus.AWAITING_REPLAN and not task.cancellation_requested:
+            return task
         await self._capture_after(task_id)
         task = self.store.get(task_id)
         if task.cancellation_requested:
