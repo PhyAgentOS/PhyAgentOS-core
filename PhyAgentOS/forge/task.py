@@ -1408,7 +1408,7 @@ class AgentTaskCoordinator:
             before_ref=task.before_snapshot_ref,
             after_ref=after_ref,
             terminal_observed_at=terminal_observed_at,
-            required_sources=list(self.config.evidence.required_image_sources),
+            required_sources=self._required_image_sources(task),
             required_kinds=list(task.verification.evidence_policy.required_kinds),
             errors=list(task.evidence_errors) + errors,
         )
@@ -1425,6 +1425,10 @@ class AgentTaskCoordinator:
             payload={"bundle_id": bundle.bundle_id},
         )
 
+    def _required_image_sources(self, task: AgentTaskRecord) -> list[str]:
+        sources = task.verification.evidence_policy.required_sources
+        return list(sources or self.config.evidence.required_image_sources)
+
     def _collector(self, task: AgentTaskRecord) -> ForgeObservationCollector:
         gateway_url = (
             task.primary_skill_binding.gateway_url
@@ -1437,7 +1441,7 @@ class AgentTaskCoordinator:
             )
         return ForgeObservationCollector(
             gateway_url,
-            required_image_sources=list(self.config.evidence.required_image_sources),
+            required_image_sources=self._required_image_sources(task),
             max_artifact_bytes=self.config.evidence.max_artifact_bytes,
             require_state="robot_state" in task.verification.evidence_policy.required_kinds,
             connection_timeout_s=self.config.evidence.connection_timeout_s,
