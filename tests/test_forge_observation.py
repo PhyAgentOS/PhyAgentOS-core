@@ -5,7 +5,13 @@ import base64
 import json
 import unittest
 
+import pytest
+
+from PhyAgentOS.config.schema import ForgeConfig
 from PhyAgentOS.forge.observation import ForgeObservationCollector, utc_now
+from PhyAgentOS.forge.task import AgentTaskCoordinator
+from PhyAgentOS.forge.tool_client import ForgeToolClient
+from PhyAgentOS.verification.contracts import TaskVerificationContract, VerificationEvidencePolicy
 
 PNG = b"\x89PNG\r\n\x1a\nsmall"
 
@@ -21,6 +27,42 @@ def image_message(sequence: int, data: bytes = PNG, source: str = "front") -> st
             "data": base64.b64encode(data).decode(),
         }
     )
+
+
+@pytest.mark.parametrize(
+    ("global_sources", "task_sources", "expected"),
+    [(["front"], ["wrist"], "wrist"), ([], ["wrist"], "wrist"), (["front"], [], "front")],
+)
+async def test_task_camera_sources_take_precedence(
+    tmp_path, monkeypatch, global_sources, task_sources, expected
+):
+    sequences = iter([1, 2])
+
+    async def start(collector):
+        sequence = next(sequences)
+        for source in ("front", "wrist"):
+            await collector._handle_image_message(image_message(sequence, source=source))
+
+    monkeypatch.setattr(ForgeObservationCollector, "start", start)
+    config = ForgeConfig()
+    config.evidence.required_image_sources = global_sources
+    policy = VerificationEvidencePolicy(required_sources=task_sources)
+    async with ForgeToolClient("http://gateway") as client:
+        coordinator = AgentTaskCoordinator(workspace=tmp_path, config=config, client=client)
+        task = coordinator.create_task(
+            task_description="Inspect the gripper",
+            verification=TaskVerificationContract(evidence_policy=policy),
+        )
+        await coordinator._capture_before(task.task_id)
+        await coordinator._capture_after(task.task_id)
+
+    saved = coordinator.get_task(task.task_id)
+    bundle = json.loads((tmp_path / saved.evidence_bundle_ref).read_text(encoding="utf-8"))
+    assert bundle["quality"]["complete"]
+    assert [(a["phase"], a["source_id"]) for a in bundle["artifacts"]] == [
+        ("before", expected),
+        ("after", expected),
+    ]
 
 
 class ForgeObservationTests(unittest.IsolatedAsyncioTestCase):
