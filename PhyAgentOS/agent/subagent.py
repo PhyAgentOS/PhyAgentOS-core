@@ -128,6 +128,11 @@ class SubagentManager:
                     model=self.model,
                 )
 
+                # chat_with_retry returns terminal failures as responses, even without raising.
+                if response.finish_reason == "error":
+                    detail = response.content or "provider returned no detail"
+                    raise RuntimeError(f"LLM call failed: {detail}")
+
                 if response.has_tool_calls:
                     tool_call_dicts = [
                         tc.to_openai_tool_call()
@@ -154,6 +159,10 @@ class SubagentManager:
                 else:
                     final_result = response.content
                     break
+            else:
+                raise RuntimeError(
+                    f"Reached the limit of {max_iterations} tool iterations without a final response."
+                )
 
             if final_result is None:
                 final_result = "Task completed but no final response was generated."
