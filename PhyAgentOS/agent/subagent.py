@@ -3,8 +3,9 @@
 import asyncio
 import json
 import uuid
+from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from loguru import logger
 
@@ -17,6 +18,13 @@ from PhyAgentOS.bus.queue import MessageBus
 from PhyAgentOS.config.schema import ExecToolConfig
 from PhyAgentOS.providers.base import LLMProvider
 from PhyAgentOS.utils.helpers import build_assistant_message
+
+
+class _Origin(TypedDict):
+    channel: str
+    chat_id: str
+    session_key: str | None
+    metadata: dict[str, Any]
 
 
 class SubagentManager:
@@ -54,13 +62,17 @@ class SubagentManager:
         origin_channel: str = "cli",
         origin_chat_id: str = "direct",
         session_key: str | None = None,
+        origin_metadata: dict[str, Any] | None = None,
     ) -> str:
         """Spawn a subagent to execute a task in the background."""
         if self.tool_policy is not None and not self.tool_policy.allows("spawn"):
             raise RuntimeError("delegation is unavailable in interaction mode")
         task_id = str(uuid.uuid4())[:8]
         display_label = label or task[:30] + ("..." if len(task) > 30 else "")
-        origin = {"channel": origin_channel, "chat_id": origin_chat_id}
+        origin = _Origin(
+            channel=origin_channel, chat_id=origin_chat_id,
+            session_key=session_key, metadata=deepcopy(origin_metadata or {}),
+        )
 
         bg_task = asyncio.create_task(
             self._run_subagent(task_id, task, display_label, origin)
@@ -86,7 +98,7 @@ class SubagentManager:
         task_id: str,
         task: str,
         label: str,
-        origin: dict[str, str],
+        origin: _Origin,
     ) -> None:
         """Execute the subagent task and announce the result."""
         logger.info("Subagent [{}] starting task: {}", task_id, label)
@@ -172,7 +184,7 @@ class SubagentManager:
         label: str,
         task: str,
         result: str,
-        origin: dict[str, str],
+        origin: _Origin,
         status: str,
     ) -> None:
         """Announce the subagent result to the main agent via the message bus."""
@@ -193,6 +205,8 @@ Summarize this naturally for the user. Keep it brief (1-2 sentences). Do not men
             sender_id="subagent",
             chat_id=f"{origin['channel']}:{origin['chat_id']}",
             content=announce_content,
+            session_key_override=origin["session_key"],
+            metadata=origin["metadata"],
         )
 
         await self.bus.publish_inbound(msg)
