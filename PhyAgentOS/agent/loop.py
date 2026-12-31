@@ -302,18 +302,39 @@ class AgentLoop:
         finally:
             self._mcp_connecting = False
 
+    @staticmethod
+    def _reply_metadata(channel: str, metadata: dict | None) -> dict:
+        """Snapshot only reply routing fields, never the original event or task context."""
+        if not metadata:
+            return {}
+        if channel == "telegram":
+            return {k: metadata[k] for k in ("message_id", "message_thread_id") if k in metadata}
+        if channel == "matrix" and (root := metadata.get("thread_root_event_id")):
+            reply_to = metadata.get("thread_reply_to_event_id") or metadata.get("event_id")
+            if reply_to:
+                return {"thread_root_event_id": root, "thread_reply_to_event_id": reply_to}
+        if channel == "slack" and isinstance(slack := metadata.get("slack"), dict):
+            return {"slack": {k: slack[k] for k in ("thread_ts", "channel_type") if k in slack}}
+        return {}
+
     def _set_tool_context(
         self,
         channel: str,
         chat_id: str,
         message_id: str | None = None,
         session_key: str | None = None,
+        metadata: dict | None = None,
     ) -> None:
         """Update context for all tools that need routing info."""
         for name in ("message", "spawn", "cron"):
-            if tool := self.tools.get(name):
-                if hasattr(tool, "set_context"):
-                    tool.set_context(channel, chat_id, *([message_id] if name == "message" else []))
+            tool = self.tools.get(name)
+            if isinstance(tool, SpawnTool):
+                tool.set_context(
+                    channel, chat_id, session_key=session_key,
+                    metadata=self._reply_metadata(channel, metadata),
+                )
+            elif tool and hasattr(tool, "set_context"):
+                tool.set_context(channel, chat_id, *([message_id] if name == "message" else []))
         if tool := self.tools.get("forge_task_create"):
             tool.set_context(session_key or f"{channel}:{chat_id}")
         if tool := self.tools.get("activate_skill"):
@@ -499,6 +520,7 @@ class AgentLoop:
             content = "No active task to stop."
         await self.bus.publish_outbound(OutboundMessage(
             channel=msg.channel, chat_id=msg.chat_id, content=content,
+            metadata=self._reply_metadata(msg.channel, msg.metadata),
         ))
 
     async def _handle_restart(self, msg: InboundMessage) -> None:
@@ -630,6 +652,7 @@ class AgentLoop:
                 chat_id,
                 msg.metadata.get("message_id"),
                 key,
+                metadata=msg.metadata,
             )
             history = session.get_history(max_messages=0)
             messages = self.context.build_messages(
@@ -711,6 +734,7 @@ class AgentLoop:
             msg.chat_id,
             msg.metadata.get("message_id"),
             key,
+            metadata=msg.metadata,
         )
         if message_tool := self.tools.get("message"):
             if isinstance(message_tool, MessageTool):
