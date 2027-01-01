@@ -318,8 +318,8 @@ export class Agent {
 		return this.steeringQueue.grouped.has(message);
 	}
 
-	finishSteering(message: AgentMessage): boolean {
-		return this.steeringQueue.grouped.delete(message);
+	finishSteering(message: AgentMessage): void {
+		this.steeringQueue.grouped.delete(message);
 	}
 
 	/** Queue a message to run only after the agent would otherwise stop. */

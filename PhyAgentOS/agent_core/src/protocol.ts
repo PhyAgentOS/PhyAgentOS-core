@@ -225,7 +225,6 @@ export type IncomingMessage =
 export interface ReadyWireMessage {
 	type: "ready";
 	protocol_version: number;
-	steering_receipts?: boolean;
 }
 
 export type InputStatusWireMessage = {
@@ -396,7 +395,6 @@ export function decodeIncomingMessage(
 			return validatePrompt(parsed);
 		case "steer": {
 			const inputId = parsed.input_id === undefined ? undefined : requiredString(parsed, "input_id");
-			if (inputId?.trim() === "") throw new ProtocolError("input_id must not be blank");
 			return {
 				type: "steer",
 				run_id: requiredString(parsed, "run_id"),

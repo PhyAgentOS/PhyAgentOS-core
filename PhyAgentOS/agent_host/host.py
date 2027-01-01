@@ -164,7 +164,6 @@ class AgentHost:
         # Steering and abort only write to the active run and do not take this lock.
         self._core_lock = asyncio.Lock()
         self._active_run_id: str | None = None
-        self._steering_receipts = False
         self._inputs: dict[str, _SteeringInput] = {}
         self._starting_run = False
         self._active_tool_task: asyncio.Task[None] | None = None
@@ -360,16 +359,13 @@ class AgentHost:
                     await self.cancel_owned_task(reason="run_interrupted")
                 raise
             finally:
-                try:
-                    for input_id in self._inputs:
-                        self._update_input(input_id, "unconfirmed")
-                finally:
-                    # The terminal can disconnect while receiving a final receipt.
-                    self._inputs.clear()
-                    self.tool_policy.steering_blocked = False
-                    self._active_run_id = None
-                    self._starting_run = False
-                    self._interrupting = False
+                for input_id in self._inputs:
+                    self._update_input(input_id, "unconfirmed")
+                self._inputs.clear()
+                self.tool_policy.steering_blocked = False
+                self._active_run_id = None
+                self._starting_run = False
+                self._interrupting = False
 
     async def _receive_run(
         self,
@@ -398,16 +394,15 @@ class AgentHost:
                 incoming = validate_core_message(incoming)
                 message_type = incoming["type"]
                 event_run_id = incoming.get("run_id")
-                if message_type == "input_status":
-                    if event_run_id == run_id:
-                        self._update_input(incoming["input_id"], incoming["status"], incoming.get("message"))
-                    continue
                 if event_run_id is not None and event_run_id != run_id:
                     raise ProtocolError(
                         f"Core message {message_type!r} belongs to run "
                         f"{event_run_id!r}, not the active run {run_id!r}"
                     )
 
+                if message_type == "input_status":
+                    self._update_input(incoming["input_id"], incoming["status"], incoming.get("message"))
+                    continue
                 if message_type == "text_delta":
                     delta = incoming["delta"]
                     text_parts.append(delta)
@@ -520,11 +515,6 @@ class AgentHost:
             if input_id is not None:
                 self._update_input(input_id, "unconfirmed")
             return False
-        if input_id is not None:
-            self._update_input(input_id, "received")
-            if not self._steering_receipts:
-                self._update_input(input_id, "unsupported")
-                return False
         payload = {
             "type": message_type,
             "run_id": self._active_run_id,
@@ -532,15 +522,13 @@ class AgentHost:
         }
         if input_id is not None:
             payload["input_id"] = input_id
+            self._update_input(input_id, "received")
         validate_steer_message(payload)
         try:
             await self._transport.send(payload)
             return True
         except (WorkerError, ProtocolError):
-            if input_id is None:
-                await self._drop_core()
-            else:
-                self._update_input(input_id, "unconfirmed")
+            await self._drop_core()
             return False
 
     def _update_input(self, input_id: str, status: str, message: dict[str, Any] | None = None) -> None:
@@ -774,7 +762,6 @@ class AgentHost:
                 raise CoreUnavailableError(
                     f"agent Core sent {ready['type']!r} instead of ready"
                 )
-            self._steering_receipts = ready.get("steering_receipts", False)
             open_message = self._open_message(migration=migration)
             validate_open_message(open_message)
             await transport.send(open_message)

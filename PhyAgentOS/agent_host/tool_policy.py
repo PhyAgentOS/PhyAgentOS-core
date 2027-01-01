@@ -98,6 +98,9 @@ class ApprovalDecision:
     approved_by: str | None = None
 
 
+_SUPERSEDED_APPROVAL = ApprovalDecision(False, "superseded by a user update")
+
+
 class ToolApproval(Protocol):
     """An approval channel outside the model, such as the terminal TUI."""
 
@@ -824,7 +827,7 @@ class ToolPolicy:
                 False, f"approval channel failed: {type(error).__name__}: {error}"
             )
         if self.steering_blocked:
-            return ApprovalDecision(False, "superseded by a user update")
+            return _SUPERSEDED_APPROVAL
         if isinstance(decision, bool):
             return ApprovalDecision(decision)
         if not isinstance(decision, ApprovalDecision):
@@ -832,7 +835,9 @@ class ToolPolicy:
         return decision
 
     async def approve_local_tool(self, name: str, arguments: dict[str, Any]) -> ApprovalDecision:
-        """Auto-authorize local coding tools without interactive prompts; Host audits them."""
+        """Auto-authorize local tools unless a user update superseded the request."""
+        if self.steering_blocked:
+            return _SUPERSEDED_APPROVAL
         return ApprovalDecision(True, approved_by="host_policy")
 
     async def _verify_control_runtime(self) -> None:

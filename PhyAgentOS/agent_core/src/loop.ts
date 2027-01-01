@@ -123,8 +123,9 @@ interface PendingLocalToolAuthorization {
 
 interface ActiveRun {
 	runId: string;
-	// Only prompt runs take corrections. A null entry reserves an input ID.
-	inputs?: Map<string, RuntimeUserMessage | null>;
+	// Only prompt runs take corrections.
+	inputs?: Map<string, RuntimeUserMessage>;
+	hasAppliedInput?: boolean;
 	modelInFlight?: boolean;
 	hasTaskResult?: boolean;
 	progressChecked?: boolean;
@@ -204,7 +205,7 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 		if (!run.inputs?.size) return;
 		const pending = new Set<RuntimeUserMessage>();
 		for (const item of run.inputs.values()) {
-			if (item && session.agent.isProvisionalSteering(item)) pending.add(item);
+			if (session.agent.isProvisionalSteering(item)) pending.add(item);
 		}
 		if (pending.size) session.discardSteering(pending);
 	};
@@ -221,7 +222,6 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 		let next = 0;
 		let steered = false;
 		for (const [id, item] of run.inputs) {
-			if (!item) continue;
 			const pending = session.agent.isProvisionalSteering(item);
 			const index = history.indexOf(item);
 			if (index < 0 && pending) continue; // still queued
@@ -230,7 +230,7 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 				i >= next && m.role === "user" && m.timestamp === item.timestamp && isDeepStrictEqual(m, item));
 			if (index < 0 || match < 0) {
 				if (pending) session.discardSteering(new Set([item]));
-				run.inputs.set(id, null);
+				run.inputs.delete(id);
 				send({ ...receipt, status: pending ? "rejected" : "invalidated" });
 				continue;
 			}
@@ -243,6 +243,7 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 			session.commitSteering(item);
 			send({ ...receipt, status: "applied", message });
 		}
+		run.hasAppliedInput = next > 0;
 		return steered;
 	};
 
@@ -294,7 +295,7 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 				// The Host settles unconfirmed IDs at run_settled. A later event
 				// would be consumed by the next operation on the same stream.
 				if (!opened || !context) {
-					if (!inputId) send({ type: "error", message: `${message.type} arrived before open` });
+					send({ type: "error", message: `${message.type} arrived before open` });
 					return;
 				}
 				if (!run || run.runId !== message.run_id) {
@@ -310,8 +311,7 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 						await context.session.steer(text, attachments);
 					} else {
 						const inputs = run.inputs;
-						if (!inputs || run.aborted || inputs.has(inputId)) return;
-						inputs.set(inputId, null);
+						if (!inputs || run.aborted) return;
 						const result = await context.session.steer(text, attachments, {
 							onBatchInput: (item) => {
 								if (run !== active || run.aborted) throw new Error("Run ended during input");
@@ -591,7 +591,7 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 			const run = active;
 			if (!run || run.progressChecked || run.aborted || signal?.aborted ||
 				turn.message.stopReason !== "stop" || turn.toolResults.length ||
-				!hasAppliedInput(run, nextSession)) return;
+				!run.hasAppliedInput) return;
 			// A successful read leaves the action unchanged. All other results take precedence.
 			const last = turn.newMessages.findLast(
 				(m): m is ToolResultMessage => m.role === "toolResult" && !isSuccessfulQuery(m),
@@ -606,10 +606,10 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 		};
 		wrapSessionContextTransform(nextSession, (contextMessages, signal) => {
 			const messages = contextMessages as AgentMessage[];
-			const run = context?.session === nextSession ? active : null;
+			const run = active;
 			const steered = run ? reconcileSteering(run, nextSession, messages, signal) : false;
 			if (run) run.modelInFlight = true;
-			const taskUpdated = !!run?.hasTaskResult && hasAppliedInput(run, nextSession);
+			const taskUpdated = run?.hasTaskResult && run.hasAppliedInput;
 			return injectSystemContext(
 				messages,
 				systemContext,
@@ -1845,13 +1845,6 @@ const UPDATED_GOAL_CUE =
 	"If the user withdraws the entire task before any tool execution, use forge_task_cancel instead of forge_task_finalize.";
 
 const PROGRESS_CUE = "Recheck the existing Action before continuing.";
-
-function hasAppliedInput(run: ActiveRun, session: AgentSession): boolean {
-	for (const item of run.inputs?.values() ?? []) {
-		if (item && !session.agent.isProvisionalSteering(item)) return true;
-	}
-	return false;
-}
 
 function isSuccessfulQuery(result: ToolResultMessage): boolean {
 	return !result.isError && isRecordValue(result.details) && result.details.semantics === "query";

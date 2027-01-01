@@ -63,7 +63,7 @@ const core = createAgentCore({
 	send: writeMessage,
 });
 
-void writeMessage({ type: "ready", protocol_version: PROTOCOL_VERSION, steering_receipts: true });
+void writeMessage({ type: "ready", protocol_version: PROTOCOL_VERSION });
 
 let queue: Promise<void> = Promise.resolve();
 let inputFailed = false;

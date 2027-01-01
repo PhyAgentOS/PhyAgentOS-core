@@ -2427,7 +2427,7 @@ export class AgentSession {
 	}
 
 	commitSteering(message: UserMessage): void {
-		if (!this.agent.finishSteering(message)) return;
+		this.agent.finishSteering(message);
 		this._entryIdsByMessage.set(message, this.sessionManager.appendMessage(message));
 	}
 

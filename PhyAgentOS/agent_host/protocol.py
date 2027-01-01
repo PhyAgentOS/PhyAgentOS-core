@@ -116,13 +116,10 @@ def validate_core_message(message: dict[str, Any]) -> dict[str, Any]:
         raise ProtocolError(f"unknown Core message type: {message_type!r}")
     if message_type == "ready":
         _protocol_version(message)
-        if not isinstance(message.get("steering_receipts", False), bool):
-            raise ProtocolError("ready.steering_receipts must be boolean")
         return message
     if message_type == "input_status":
         _required_str(message, "run_id")
-        if not _required_str(message, "input_id").strip():
-            raise ProtocolError("input_id must not be blank")
+        _required_str(message, "input_id")
         status = _required_str(message, "status")
         if status == "applied":
             validate_history_message(message.get("message"), roles={"user"})
@@ -395,8 +392,7 @@ def validate_steer_message(message: dict[str, Any]) -> dict[str, Any]:
         raise ProtocolError("expected a steer or follow_up message")
     _required_str(message, "run_id")
     if "input_id" in message:
-        if not _required_str(message, "input_id").strip():
-            raise ProtocolError("input_id must not be blank")
+        _required_str(message, "input_id")
     validate_history_message(message.get("message"), roles={"user"})
     return message
 
