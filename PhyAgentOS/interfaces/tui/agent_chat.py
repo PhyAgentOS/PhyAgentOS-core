@@ -115,18 +115,17 @@ class AgentChatTUI:
                             await turn
                     break
                 parts = stripped.split(maxsplit=1) if stripped.startswith("/") else []
-                explicit_steer = bool(parts) and parts[0] == "/steer"
                 approval = self._approval
-                if approval is not None and not approval.done() and not explicit_steer:
-                    approval.set_result(stripped.lower() in {"y", "yes"})
-                    continue
-                if not stripped:
-                    continue
-                if explicit_steer:
+                if parts and parts[0] == "/steer":
                     if turn is None or len(parts) < 2:
                         self.console.print("Use /steer <update> during an active turn.")
                         continue
                     stripped = parts[1]
+                elif approval is not None and not approval.done():
+                    approval.set_result(stripped.lower() in {"y", "yes"})
+                    continue
+                elif not stripped:
+                    continue
                 elif turn is not None and parts:
                     self.console.print("Turn in progress. Use /steer, /cancel or /pause.")
                     continue
@@ -176,12 +175,10 @@ class AgentChatTUI:
             return False
         return result.ok
 
-    def _input_status(self, _input_id: str, status: str) -> None:
-        message = {
-            "invalidated": "invalidated. New starts blocked this turn",
-            "handled": "handled by an extension",
-        }.get(status, status)
-        self.console.print(f"Steering {message}.", markup=False)
+    def _input_status(self, status: str) -> None:
+        if status == "handled":
+            status = "handled by an extension"
+        self.console.print(f"Steering {status}.", markup=False)
 
     def _stream_text(self, delta: str) -> None:
         self.console.print(delta, end="", markup=False, highlight=False)

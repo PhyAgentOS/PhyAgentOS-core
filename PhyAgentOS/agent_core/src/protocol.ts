@@ -233,7 +233,7 @@ export type InputStatusWireMessage = {
 	input_id: string;
 } & (
 	| { status: "applied"; message: UserMessage }
-	| { status: "rejected" | "handled" | "invalidated" }
+	| { status: "rejected" | "handled" }
 );
 
 export interface OpenedWireMessage {
@@ -393,15 +393,13 @@ export function decodeIncomingMessage(
 			return validateOpen(parsed);
 		case "prompt":
 			return validatePrompt(parsed);
-		case "steer": {
-			const inputId = parsed.input_id === undefined ? undefined : requiredString(parsed, "input_id");
+		case "steer":
 			return {
 				type: "steer",
 				run_id: requiredString(parsed, "run_id"),
 				message: validatePromptUser(parsed),
-				...(inputId === undefined ? {} : { input_id: inputId }),
+				...(parsed.input_id === undefined ? {} : { input_id: requiredString(parsed, "input_id") }),
 			};
-		}
 		case "follow_up":
 			return { type: "follow_up", run_id: requiredString(parsed, "run_id"), message: validatePromptUser(parsed) };
 		case "compact":

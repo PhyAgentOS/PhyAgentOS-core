@@ -124,11 +124,11 @@ interface PendingLocalToolAuthorization {
 interface ActiveRun {
 	runId: string;
 	// Only prompt runs take corrections.
-	inputs?: Map<string, RuntimeUserMessage>;
-	hasAppliedInput?: boolean;
+	pendingInputs?: Map<string, RuntimeUserMessage>;
+	steering?: "applied" | "answered" | "checked";
 	modelInFlight?: boolean;
 	hasTaskResult?: boolean;
-	progressChecked?: boolean;
+	lastNonRead?: ToolResultMessage;
 	pending: Map<string, PendingToolResult>;
 	localToolAuthorizations: Map<string, PendingLocalToolAuthorization>;
 	readOnlyLocalToolCalls: Set<string>;
@@ -201,50 +201,32 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 		}
 	};
 
-	const discardInputs = (run: ActiveRun, session: AgentSession): void => {
-		if (!run.inputs?.size) return;
-		const pending = new Set<RuntimeUserMessage>();
-		for (const item of run.inputs.values()) {
-			if (session.agent.isProvisionalSteering(item)) pending.add(item);
-		}
-		if (pending.size) session.discardSteering(pending);
-	};
-
-	// The session identifies delivered inputs. Context hooks may clone or filter
-	// them, so check the outgoing messages in order before confirming delivery.
-	const reconcileSteering = (
+	// Context hooks may clone or filter inputs. Confirm each one on its first request.
+	const confirmSteering = (
 		run: ActiveRun, session: AgentSession, messages: AgentMessage[], signal?: AbortSignal,
-	): boolean => {
-		if (!run.inputs?.size) return false;
+	): void => {
+		if (!run.pendingInputs?.size) return;
 		signal?.throwIfAborted();
 		const history = session.messages;
-		const lastAssistant = history.findLastIndex((m) => m.role === "assistant");
 		let next = 0;
-		let steered = false;
-		for (const [id, item] of run.inputs) {
-			const pending = session.agent.isProvisionalSteering(item);
-			const index = history.indexOf(item);
-			if (index < 0 && pending) continue; // still queued
+		for (const [id, item] of run.pendingInputs) {
+			if (!history.includes(item)) continue; // still queued
+			run.pendingInputs.delete(id);
 			const receipt = { type: "input_status" as const, run_id: run.runId, input_id: id };
 			const match = messages.findIndex((m, i) =>
 				i >= next && m.role === "user" && m.timestamp === item.timestamp && isDeepStrictEqual(m, item));
-			if (index < 0 || match < 0) {
-				if (pending) session.discardSteering(new Set([item]));
-				run.inputs.delete(id);
-				send({ ...receipt, status: pending ? "rejected" : "invalidated" });
+			if (match < 0) {
+				session.discardSteering(new Set([item]));
+				send({ ...receipt, status: "rejected" });
 				continue;
 			}
-			// Include the cue on retries until an assistant reply follows the update.
 			next = match + 1;
-			steered ||= index > lastAssistant;
-			if (!pending) continue;
 			const message = toExportMessage(item);
 			if (message?.role !== "user") throw new Error("Invalid steering input");
 			session.commitSteering(item);
+			run.steering = "applied";
 			send({ ...receipt, status: "applied", message });
 		}
-		run.hasAppliedInput = next > 0;
-		return steered;
 	};
 
 	const handle = async (message: IncomingMessage): Promise<void> => {
@@ -310,7 +292,7 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 					} else if (!inputId) {
 						await context.session.steer(text, attachments);
 					} else {
-						const inputs = run.inputs;
+						const inputs = run.pendingInputs;
 						if (!inputs || run.aborted) return;
 						const result = await context.session.steer(text, attachments, {
 							onBatchInput: (item) => {
@@ -415,9 +397,6 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 					return;
 				}
 				active.pending.delete(message.tool_call_id);
-				const { details } = message;
-				active.hasTaskResult ||= isRecordValue(details) &&
-					(typeof details.task_id === "string" || details.semantics === "action");
 				pending.resolve(message);
 				return;
 			}
@@ -589,34 +568,31 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 			const decision = await finishTurn?.(turn, signal);
 			if (decision) return decision;
 			const run = active;
-			if (!run || run.progressChecked || run.aborted || signal?.aborted ||
-				turn.message.stopReason !== "stop" || turn.toolResults.length ||
-				!run.hasAppliedInput) return;
-			// A successful read leaves the action unchanged. All other results take precedence.
-			const last = turn.newMessages.findLast(
-				(m): m is ToolResultMessage => m.role === "toolResult" && !isSuccessfulQuery(m),
-			);
+			if (!run || run.steering !== "answered" || run.aborted || signal?.aborted ||
+				turn.message.stopReason !== "stop" || turn.toolResults.length) return;
+			const last = run.lastNonRead;
 			if (!last || last.isError || !isRecordValue(last.details)) return;
 			const { semantics, terminal, status, invocation_id } = last.details;
 			if (semantics !== "action" || terminal !== false ||
-				(status !== "running" && status !== "pending") ||
+				(status !== "running" && status !== "pending" && status !== "accepted") ||
 				typeof invocation_id !== "string" || !invocation_id) return;
-			run.progressChecked = true;
+			run.steering = "checked";
 			return { action: "continue" };
 		};
 		wrapSessionContextTransform(nextSession, (contextMessages, signal) => {
 			const messages = contextMessages as AgentMessage[];
 			const run = active;
-			const steered = run ? reconcileSteering(run, nextSession, messages, signal) : false;
-			if (run) run.modelInFlight = true;
-			const taskUpdated = run?.hasTaskResult && run.hasAppliedInput;
+			if (run) {
+				confirmSteering(run, nextSession, messages, signal);
+				run.modelInFlight = true;
+			}
 			return injectSystemContext(
 				messages,
 				systemContext,
 				toolFailureRecoveryCue(messages, signal),
 				actionVerificationCue(messages, signal),
-				steered,
-				taskUpdated,
+				run?.steering === "applied",
+				run?.hasTaskResult && !!run.steering,
 			);
 		});
 		const nextContext: SessionContext = {
@@ -854,17 +830,14 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 			return;
 		}
 		const { text, images } = userPromptInput(prompt);
-		run.inputs = new Map();
+		run.pendingInputs = new Map();
 		let status: "completed" | "failed" | "aborted" = "completed";
 		let error: string | undefined;
 		try {
-			await current.session.prompt(text, {
-				...(images.length ? { images } : {}),
-				// An abort can predate the session's own active-run flag.
-				preflightResult: (result) => {
-					if (result === "started" && run.aborted) void current.session.abort();
-				},
-			});
+			await current.session.prompt(
+				text,
+				images.length > 0 ? { images } : undefined,
+			);
 			const last = run.lastAssistant ?? lastAssistantMessage(current.session.messages);
 			if (run.aborted || last?.stopReason === "aborted") {
 				status = "aborted";
@@ -878,7 +851,7 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 			status = "failed";
 			error = errorText(caught);
 		} finally {
-			discardInputs(run, current.session);
+			if (run.pendingInputs.size) current.session.discardSteering(new Set(run.pendingInputs.values()));
 			for (const pending of run.pending.values()) {
 				pending.reject(new Error("run settled"));
 			}
@@ -941,9 +914,20 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 				return;
 			}
 			case "message_end": {
+				if (event.message.role === "toolResult") {
+					// A reply interruption restarts the inner loop. Keep results in call order for this run.
+					const { details } = event.message;
+					run.hasTaskResult ||= isRecordValue(details) &&
+						(typeof details.task_id === "string" || details.semantics === "action");
+					if (!isSuccessfulRead(event.message)) run.lastNonRead = event.message;
+				}
 				if (event.message.role !== "assistant") return;
 				run.modelInFlight = false;
 				const assistant = event.message as RuntimeAssistantMessage;
+				// Keep the steering cue on retries until the model replies.
+				if (run.steering === "applied" && assistant.stopReason !== "error" && assistant.stopReason !== "aborted") {
+					run.steering = "answered";
+				}
 				run.lastAssistant = assistant;
 				const toolCalls = assistantToolCalls(assistant);
 				send({
@@ -1846,8 +1830,11 @@ const UPDATED_GOAL_CUE =
 
 const PROGRESS_CUE = "Recheck the existing Action before continuing.";
 
-function isSuccessfulQuery(result: ToolResultMessage): boolean {
-	return !result.isError && isRecordValue(result.details) && result.details.semantics === "query";
+function isSuccessfulRead(result: ToolResultMessage): boolean {
+	if (result.isError) return false;
+	// Host reads do not carry the Gateway's Query semantics.
+	if (result.toolName === "forge_task_get" || result.toolName === "forge_tool_context") return true;
+	return isRecordValue(result.details) && result.details.semantics === "query";
 }
 
 /**
@@ -1896,7 +1883,7 @@ function injectSystemContext(
 	for (let i = index - 1; i >= 0; i--) {
 		const m = projected[i];
 		if (m.role === "assistant") break;
-		if (m.role !== "toolResult" || !isSuccessfulQuery(m)) continue;
+		if (m.role !== "toolResult" || !isSuccessfulRead(m)) continue;
 		const note = { type: "text" as const, text: "[PAOS: Observation from the earlier request.]" };
 		projected[i] = { ...m, content: [...m.content, note] };
 	}

@@ -148,7 +148,7 @@ export interface AgentOptions {
 
 class PendingMessageQueue {
 	private messages: AgentMessage[] = [];
-	readonly grouped = new WeakSet<AgentMessage>();
+	readonly grouped = new Set<AgentMessage>();
 	public mode: QueueMode;
 
 	constructor(mode: QueueMode) {
@@ -167,14 +167,17 @@ class PendingMessageQueue {
 	peek(): AgentMessage[] {
 		if (this.mode === "all") return this.messages.slice();
 		const first = this.messages[0];
-		if (first && this.grouped.has(first)) return this.messages.filter((m) => this.grouped.has(m));
+		if (first && this.grouped.has(first)) {
+			// Keep ordinary inputs in order between batches of corrections.
+			const end = this.messages.findIndex((m) => !this.grouped.has(m));
+			return this.messages.slice(0, end < 0 ? undefined : end);
+		}
 		return first ? [first] : [];
 	}
 
 	drain(): AgentMessage[] {
 		const drained = this.peek();
-		if (drained.length > 1 && drained.length < this.messages.length) this.clear(new Set(drained));
-		else this.messages = this.messages.slice(drained.length);
+		this.messages = this.messages.slice(drained.length);
 		return drained;
 	}
 
@@ -314,8 +317,8 @@ export class Agent {
 	}
 
 	/** Batched inputs are provisional until the request projection accepts them. */
-	isProvisionalSteering(message: AgentMessage): boolean {
-		return this.steeringQueue.grouped.has(message);
+	get provisionalSteering(): ReadonlySet<AgentMessage> {
+		return this.steeringQueue.grouped;
 	}
 
 	finishSteering(message: AgentMessage): void {

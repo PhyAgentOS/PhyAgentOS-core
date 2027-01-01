@@ -1279,7 +1279,7 @@ def _error_result(
                 details["task"] = _task_payload(task)
             except Exception:
                 task = None
-    if task is not None and not isinstance(error, (ForgeApprovalDeniedError, ForgeApprovalRequiredError)):
+    if task is not None and not isinstance(error, ForgeApprovalDeniedError):
         semantics = {"query"} if tool.operation == "tool_query" else {"action", "session"}
         executions = [item for item in task.execution_records if item.semantics in semantics]
         if executions:
@@ -1337,7 +1337,11 @@ def _error_result(
     else:
         details.update(error="host_exception", message=str(error), error_type=type(error).__name__)
         message = f"Forge {tool.operation} failed before a result was available: {error}"
-    return _result(message, is_error=True, **details)
+    return ForgeToolResult(
+        content=[{"type": "text", "text": message}],
+        is_error=True,
+        details=details,
+    )
 
 
 def _result(text: str, *, is_error: bool, **details: Any) -> ForgeToolResult:

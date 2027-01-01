@@ -58,12 +58,6 @@ class CoreUnavailableError(AgentHostError):
     """The Node Core exited or violated the Host/Core protocol."""
 
 
-@dataclass
-class _SteeringInput:
-    notify: Callable[[str, str], None]
-    status: str = "received"
-
-
 @dataclass(frozen=True)
 class RunResult:
     """The outcome of one user prompt."""
@@ -164,7 +158,7 @@ class AgentHost:
         # Steering and abort only write to the active run and do not take this lock.
         self._core_lock = asyncio.Lock()
         self._active_run_id: str | None = None
-        self._inputs: dict[str, _SteeringInput] = {}
+        self._inputs: dict[str, Callable[[str], None] | None] = {}
         self._starting_run = False
         self._active_tool_task: asyncio.Task[None] | None = None
         if tool_policy is None:
@@ -489,19 +483,17 @@ class AgentHost:
                 str(error),
             )
 
-    async def steer(
-        self, text: str, *, on_status: Callable[[str, str], None] | None = None,
-    ) -> bool:
-        """Return whether the correction was sent. Optional receipts track delivery."""
+    async def steer(self, text: str, *, on_status: Callable[[str], None] | None = None) -> bool:
+        """Queue a correction. Requesting status updates also interrupts a reply in progress."""
         if on_status is None:
             return await self._send_active_input("steer", text)
 
-        input_id = uuid.uuid4().hex
         if self._active_run_id is None and not self._starting_run:
-            on_status(input_id, "unconfirmed")
+            on_status("unconfirmed")
             return False
 
-        self._inputs[input_id] = _SteeringInput(on_status)
+        input_id = uuid.uuid4().hex
+        self._inputs[input_id] = on_status
         return await self._send_active_input("steer", text, input_id)
 
     async def follow_up(self, text: str) -> bool:
@@ -532,19 +524,19 @@ class AgentHost:
             return False
 
     def _update_input(self, input_id: str, status: str, message: dict[str, Any] | None = None) -> None:
-        item = self._inputs.get(input_id)
-        # Only an applied input can subsequently disappear from a request.
-        expected = "applied" if status == "invalidated" else "received"
-        if item is None or item.status != expected:
+        notify = self._inputs.get(input_id)
+        if notify is None:
             return
         if status == "applied" and message is not None:
             self.conversation.append(message)
             self.store.save(self.conversation)
-        item.status = status
-        # Keep earlier proposals blocked until every update has been applied.
-        self.tool_policy.steering_blocked = any(i.status != "applied" for i in self._inputs.values())
+            del self._inputs[input_id]
+        elif status != "received":
+            # An undelivered update still blocks old proposals, but needs no further notification.
+            self._inputs[input_id] = None
+        self.tool_policy.steering_blocked = bool(self._inputs)
         self._append_audit("input_status", run_id=self._active_run_id, input_id=input_id, status=status)
-        item.notify(input_id, status)
+        notify(status)
 
     async def pause(self) -> bool:
         """Interrupt only the model. Keep this conversation's Forge task resumable."""

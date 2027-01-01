@@ -818,12 +818,14 @@ class ToolPolicy:
     async def _approve(self, request: Any) -> ApprovalDecision:
         assert self._approval is not None
         # A user update can arrive before this prompt or while we wait for its answer.
+        if self.steering_blocked:
+            return _SUPERSEDED_APPROVAL
         try:
-            decision = None if self.steering_blocked else self._approval.approve(request)
+            decision = self._approval.approve(request)
             if inspect.isawaitable(decision):
                 decision = await decision
         except Exception as error:
-            decision = ApprovalDecision(
+            return ApprovalDecision(
                 False, f"approval channel failed: {type(error).__name__}: {error}"
             )
         if self.steering_blocked:

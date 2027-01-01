@@ -123,7 +123,7 @@ def validate_core_message(message: dict[str, Any]) -> dict[str, Any]:
         status = _required_str(message, "status")
         if status == "applied":
             validate_history_message(message.get("message"), roles={"user"})
-        elif status not in {"handled", "rejected", "invalidated"}:
+        elif status not in {"handled", "rejected"}:
             raise ProtocolError("unknown input status")
         return message
     if message_type == "opened":
@@ -391,8 +391,6 @@ def validate_steer_message(message: dict[str, Any]) -> dict[str, Any]:
     if message.get("type") not in {"steer", "follow_up"}:
         raise ProtocolError("expected a steer or follow_up message")
     _required_str(message, "run_id")
-    if "input_id" in message:
-        _required_str(message, "input_id")
     validate_history_message(message.get("message"), roles={"user"})
     return message
 
