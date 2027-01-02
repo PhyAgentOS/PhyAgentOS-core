@@ -68,6 +68,7 @@ class AgentChatTUI:
         if message is not None:
             return 0 if await self._submit(host, message) else 1
         self.console.print(
+            "While busy, type an update. At approval, use /steer <update>. "
             "Commands: /compact [instructions], /cancel, /pause (leave task running), /exit.",
             style="dim", markup=False,
         )
@@ -113,14 +114,26 @@ class AgentChatTUI:
                             # Preserve the final turn of piped input.
                             await turn
                     break
-                if self._approval is not None:
-                    if not self._approval.done():
-                        self._approval.set_result(stripped.lower() in {"y", "yes"})
+                parts = stripped.split(maxsplit=1) if stripped.startswith("/") else []
+                approval = self._approval
+                if parts and parts[0] == "/steer":
+                    if turn is None or len(parts) < 2:
+                        self.console.print("Use /steer <update> during an active turn.")
+                        continue
+                    stripped = parts[1]
+                elif approval is not None and not approval.done():
+                    approval.set_result(stripped.lower() in {"y", "yes"})
                     continue
-                if not stripped:
+                elif not stripped:
+                    continue
+                elif turn is not None and parts:
+                    self.console.print("Turn in progress. Use /steer, /cancel or /pause.")
                     continue
                 if turn is not None:
-                    self.console.print("Turn in progress. Use /cancel or /pause.")
+                    # Invalidate pending proposals before releasing the waiting approval.
+                    await host.steer(stripped, on_status=self._input_status)
+                    if approval is not None and not approval.done():
+                        approval.set_result(False)
                     continue
                 if stripped == "/compact" or stripped.startswith("/compact "):
                     instructions = stripped[len("/compact") :].strip() or None
@@ -161,6 +174,11 @@ class AgentChatTUI:
             self.console.print(f"[red]Run failed: {result.error}[/red]")
             return False
         return result.ok
+
+    def _input_status(self, status: str) -> None:
+        if status == "handled":
+            status = "handled by an extension"
+        self.console.print(f"Steering {status}.", markup=False)
 
     def _stream_text(self, delta: str) -> None:
         self.console.print(delta, end="", markup=False, highlight=False)

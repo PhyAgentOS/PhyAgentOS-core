@@ -11,7 +11,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import type { ThinkingLevel } from "@paos/agent-core/runtime/agent";
+import { isDeepStrictEqual } from "node:util";
+import type { AgentMessage, ThinkingLevel } from "@paos/agent-core/runtime/agent";
 import {
 	type Api,
 	type AssistantMessage as RuntimeAssistantMessage,
@@ -122,6 +123,12 @@ interface PendingLocalToolAuthorization {
 
 interface ActiveRun {
 	runId: string;
+	// Only prompt runs take corrections.
+	pendingInputs?: Map<RuntimeUserMessage, string>;
+	steering?: "applied" | "answered" | "checked";
+	modelInFlight?: boolean;
+	hasTaskResult?: boolean;
+	lastNonRead?: ToolResultMessage;
 	pending: Map<string, PendingToolResult>;
 	localToolAuthorizations: Map<string, PendingLocalToolAuthorization>;
 	readOnlyLocalToolCalls: Set<string>;
@@ -194,6 +201,34 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 		}
 	};
 
+	// Context hooks may clone or filter inputs. Confirm each one on its first request.
+	const confirmSteering = (
+		run: ActiveRun, session: AgentSession, messages: AgentMessage[], signal?: AbortSignal,
+	): void => {
+		if (!run.pendingInputs?.size) return;
+		signal?.throwIfAborted();
+		const history = session.messages;
+		let next = 0;
+		for (const [item, id] of run.pendingInputs) {
+			if (!history.includes(item)) continue; // still queued
+			run.pendingInputs.delete(item);
+			const receipt = { type: "input_status" as const, run_id: run.runId, input_id: id };
+			const match = messages.findIndex((m, i) =>
+				i >= next && m.role === "user" && m.timestamp === item.timestamp && isDeepStrictEqual(m, item));
+			if (match < 0) {
+				session.discardSteering(new Set([item]));
+				send({ ...receipt, status: "rejected" });
+				continue;
+			}
+			next = match + 1;
+			const message = toExportMessage(item);
+			if (message?.role !== "user") throw new Error("Invalid steering input");
+			session.commitSteering(item);
+			run.steering = "applied";
+			send({ ...receipt, status: "applied", message });
+		}
+	};
+
 	const handle = async (message: IncomingMessage): Promise<void> => {
 		switch (message.type) {
 			case "open": {
@@ -237,26 +272,47 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 			}
 			case "steer":
 			case "follow_up": {
+				const inputId = message.type === "steer" ? message.input_id : undefined;
+				const run = active;
+				// The Host settles unconfirmed IDs at run_settled. A later event
+				// would be consumed by the next operation on the same stream.
 				if (!opened || !context) {
 					send({ type: "error", message: `${message.type} arrived before open` });
 					return;
 				}
-				if (!active || active.runId !== message.run_id) {
-					send({
-						type: "error",
-						message: `${message.type} for inactive run ${message.run_id}`,
-					});
+				if (!run || run.runId !== message.run_id) {
+					if (!inputId) send({ type: "error", message: `${message.type} for inactive run ${message.run_id}` });
 					return;
 				}
 				try {
 					const { text, images } = userPromptInput(message.message);
-					if (message.type === "steer") {
-						await context.session.steer(text, images.length > 0 ? images : undefined);
+					const attachments = images.length ? images : undefined;
+					if (message.type === "follow_up") {
+						await context.session.followUp(text, attachments);
+					} else if (!inputId) {
+						await context.session.steer(text, attachments);
 					} else {
-						await context.session.followUp(text, images.length > 0 ? images : undefined);
+						const inputs = run.pendingInputs;
+						if (!inputs || run.aborted) return;
+						const result = await context.session.steer(text, attachments, {
+							onBatchInput: (item) => {
+								if (run !== active || run.aborted) throw new Error("Run ended during input");
+								inputs.set(item, inputId);
+							},
+						});
+						if (active !== run || run.aborted) return;
+						if (result === "handled") {
+							send({ type: "input_status", run_id: run.runId, input_id: inputId, status: "handled" });
+						} else if (run.modelInFlight) {
+							// Stop only this response. The session resumes with the queued input.
+							context.session.agent.abort();
+						}
 					}
 				} catch (error) {
-					send({ type: "error", message: errorText(error) });
+					if (!inputId) send({ type: "error", message: errorText(error) });
+					else if (active === run && !run.aborted) {
+						send({ type: "input_status", run_id: run.runId, input_id: inputId, status: "rejected" });
+					}
 				}
 				return;
 			}
@@ -360,6 +416,7 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 			}
 			case "abort": {
 				if (!active || active.runId !== message.run_id) return;
+				active.aborted = true;
 				if (context) void context.session.abort();
 				return;
 			}
@@ -503,14 +560,52 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 				...customTools.map((tool) => tool.name),
 			]),
 		]);
-		wrapSessionContextTransform(nextSession, (messages, signal) =>
-			injectSystemContext(
-				messages as Array<{ role: string }>,
+		const finishTurn = nextSession.agent.finishTurn;
+		nextSession.agent.finishTurn = async (turn, signal) => {
+			const run = active;
+			const { stopReason } = turn.message;
+			if (run) {
+				// Keep ordered results across reply interruptions, which restart the inner loop.
+				for (const result of turn.toolResults) {
+					const { details } = result;
+					run.hasTaskResult ||= isRecordValue(details) &&
+						(typeof details.task_id === "string" || details.semantics === "action");
+					if (!isSuccessfulRead(result)) run.lastNonRead = result;
+				}
+				if (run.steering === "applied" && stopReason !== "error" && stopReason !== "aborted") {
+					run.steering = "answered";
+				}
+			}
+			const decision = await finishTurn?.(turn, signal);
+			if (decision) return decision;
+			// After a plain progress report, allow one more decision on a live action.
+			if (!run || run.steering !== "answered" || run.aborted || signal?.aborted ||
+				stopReason !== "stop" || turn.toolResults.length) return;
+			const last = run.lastNonRead;
+			if (!last || last.isError || !isRecordValue(last.details)) return;
+			const { semantics, terminal, status, invocation_id } = last.details;
+			if (semantics !== "action" || terminal !== false ||
+				(status !== "running" && status !== "pending" && status !== "accepted") ||
+				typeof invocation_id !== "string" || !invocation_id) return;
+			run.steering = "checked";
+			return { action: "continue" };
+		};
+		wrapSessionContextTransform(nextSession, (contextMessages, signal) => {
+			const messages = contextMessages as AgentMessage[];
+			const run = active;
+			if (run) {
+				confirmSteering(run, nextSession, messages, signal);
+				run.modelInFlight = true;
+			}
+			return injectSystemContext(
+				messages,
 				systemContext,
 				toolFailureRecoveryCue(messages, signal),
 				actionVerificationCue(messages, signal),
-			),
-		);
+				run?.steering === "applied",
+				run?.hasTaskResult && !!run.steering,
+			);
+		});
 		const nextContext: SessionContext = {
 			session: nextSession,
 			sessionManager: input.sessionManager,
@@ -746,6 +841,8 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 			return;
 		}
 		const { text, images } = userPromptInput(prompt);
+		run.pendingInputs = new Map();
+		current.session.agent.provisionalSteering = run.pendingInputs;
 		let status: "completed" | "failed" | "aborted" = "completed";
 		let error: string | undefined;
 		try {
@@ -766,6 +863,8 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 			status = "failed";
 			error = errorText(caught);
 		} finally {
+			current.session.agent.provisionalSteering = undefined;
+			if (run.pendingInputs.size) current.session.discardSteering(run.pendingInputs);
 			for (const pending of run.pending.values()) {
 				pending.reject(new Error("run settled"));
 			}
@@ -829,6 +928,7 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 			}
 			case "message_end": {
 				if (event.message.role !== "assistant") return;
+				run.modelInFlight = false;
 				const assistant = event.message as RuntimeAssistantMessage;
 				run.lastAssistant = assistant;
 				const toolCalls = assistantToolCalls(assistant);
@@ -907,7 +1007,7 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 				return;
 			}
 			case "agent_settled": {
-				run.aborted = event.aborted;
+				run.aborted ||= event.aborted;
 				if (event.aborted) {
 					for (const pending of run.localToolAuthorizations.values()) {
 						pending.reject(new Error("run aborted while waiting for local tool approval"));
@@ -1702,6 +1802,9 @@ function errorText(error: unknown): string {
 const PAOS_CONTEXT_SECTION = "paos_forge_skill_context";
 const PAOS_TOOL_FAILURE_RECOVERY_SECTION = "paos_tool_failure_recovery";
 const PAOS_ACTION_VERIFICATION_SECTION = "paos_action_verification";
+const PAOS_STEERING_SECTION = "paos_steering";
+const PAOS_UPDATED_GOAL_SECTION = "paos_updated_goal";
+const PAOS_PROGRESS_SECTION = "paos_progress";
 
 const TOOL_FAILURE_RECOVERY_CUE =
 	"The immediately preceding tool batch returned at least one error result (isError=true). " +
@@ -1718,18 +1821,38 @@ const ACTION_VERIFICATION_CUE =
 	"Before deciding the next action, obtain fresh relevant observation of the environment and compare the observed state with the intended outcome. " +
 	"Then continue, adjust, or stop based on the observed evidence; do not claim task success from the Action result alone.";
 
+const STEERING_CUE =
+	"Follow the revised goal. Preserve unchanged steps and skip withdrawn or deferred ones. " +
+	"Use fresh read-only calls for requested lookups. If asked, report verified progress first.";
+
+const UPDATED_GOAL_CUE =
+	"Do not resubmit work. Track pending Actions with forge_tool_action_result and the same invocation_id " +
+	"until a terminal result, error, or stop request. " +
+	"If the user withdraws the entire task before any tool execution, use forge_task_cancel instead of forge_task_finalize.";
+
+const PROGRESS_CUE = "Recheck the existing Action before continuing.";
+
+function isSuccessfulRead(result: ToolResultMessage): boolean {
+	if (result.isError) return false;
+	// Host reads do not carry the Gateway's Query semantics.
+	if (result.toolName === "forge_task_get" || result.toolName === "forge_tool_context") return true;
+	return isRecordValue(result.details) && result.details.semantics === "query";
+}
+
 /**
  * Inject the latest Host-owned Forge/Skill context and any targeted
  * request-time recovery or Action verification cues into the request
  * projection. They are request-time only: they never enter the saved
  * transcript or tool history.
  */
-function injectSystemContext<T extends { role: string }>(
-	messages: T[],
+function injectSystemContext(
+	messages: AgentMessage[],
 	context: string,
 	toolFailureCue?: string,
 	actionVerificationCue?: string,
-): T[] {
+	steered = false,
+	taskUpdated = false,
+): AgentMessage[] {
 	const sections: Record<string, string> = {};
 	if (context.trim().length > 0) sections[PAOS_CONTEXT_SECTION] = context;
 	if (toolFailureCue !== undefined) {
@@ -1738,16 +1861,35 @@ function injectSystemContext<T extends { role: string }>(
 	if (actionVerificationCue !== undefined) {
 		sections[PAOS_ACTION_VERIFICATION_SECTION] = actionVerificationCue;
 	}
+	if (steered) sections[PAOS_STEERING_SECTION] = STEERING_CUE;
+	if (taskUpdated) sections[PAOS_UPDATED_GOAL_SECTION] = UPDATED_GOAL_CUE;
 	if (Object.keys(sections).length === 0) return messages;
-	const update = {
+	const update: AgentMessage = {
 		role: "system",
 		content: "",
 		sections,
 		timestamp: 0,
 	};
-	const firstNonSystem = messages.findIndex((message) => message.role !== "system");
-	const index = firstNonSystem === -1 ? messages.length : firstNonSystem;
-	return [...messages.slice(0, index), update as unknown as T, ...messages.slice(index)];
+	if (taskUpdated && messages.at(-1)?.role === "assistant") {
+		sections[PAOS_PROGRESS_SECTION] = PROGRESS_CUE;
+		return [...messages, update];
+	}
+	// Keep the update after prior observations, next to the user's correction.
+	// Never split an assistant's tool calls from their matching results.
+	const index = steered
+		? messages.findLastIndex((message) => message.role !== "user") + 1
+		: messages.findIndex((message) => message.role !== "system");
+	const projected = messages.toSpliced(index < 0 ? messages.length : index, 0, update);
+	if (!steered) return projected;
+	// Mark only the last batch in this request. Keep stored observations intact.
+	for (let i = index - 1; i >= 0; i--) {
+		const m = projected[i];
+		if (m.role === "assistant") break;
+		if (m.role !== "toolResult" || !isSuccessfulRead(m)) continue;
+		const note = { type: "text" as const, text: "[PAOS: Observation from the earlier request.]" };
+		projected[i] = { ...m, content: [...m.content, note] };
+	}
+	return projected;
 }
 
 /**

@@ -158,6 +158,7 @@ class AgentHost:
         # Steering and abort only write to the active run and do not take this lock.
         self._core_lock = asyncio.Lock()
         self._active_run_id: str | None = None
+        self._inputs: dict[str, Callable[[str], None] | None] = {}
         self._starting_run = False
         self._active_tool_task: asyncio.Task[None] | None = None
         if tool_policy is None:
@@ -352,6 +353,10 @@ class AgentHost:
                     await self.cancel_owned_task(reason="run_interrupted")
                 raise
             finally:
+                for input_id in self._inputs:
+                    self._update_input(input_id, "unconfirmed")
+                self._inputs.clear()
+                self.tool_policy.steering_blocked = False
                 self._active_run_id = None
                 self._starting_run = False
                 self._interrupting = False
@@ -389,6 +394,9 @@ class AgentHost:
                         f"{event_run_id!r}, not the active run {run_id!r}"
                     )
 
+                if message_type == "input_status":
+                    self._update_input(incoming["input_id"], incoming["status"], incoming.get("message"))
+                    continue
                 if message_type == "text_delta":
                     delta = incoming["delta"]
                     text_parts.append(delta)
@@ -475,22 +483,38 @@ class AgentHost:
                 str(error),
             )
 
-    async def steer(self, text: str) -> bool:
-        """Queue a steering message on the active run."""
-        return await self._send_active_input("steer", text)
+    async def steer(self, text: str, *, on_status: Callable[[str], None] | None = None) -> bool:
+        """Queue a correction. Requesting status updates also interrupts a reply in progress."""
+        if on_status is None:
+            return await self._send_active_input("steer", text)
+
+        if self._active_run_id is None and not self._starting_run:
+            on_status("unconfirmed")
+            return False
+
+        input_id = uuid.uuid4().hex
+        self._inputs[input_id] = on_status
+        return await self._send_active_input("steer", text, input_id)
 
     async def follow_up(self, text: str) -> bool:
         """Queue a follow-up message on the active run."""
         return await self._send_active_input("follow_up", text)
 
-    async def _send_active_input(self, message_type: str, text: str) -> bool:
+    async def _send_active_input(
+        self, message_type: str, text: str, input_id: str | None = None,
+    ) -> bool:
         if self._active_run_id is None or self._transport is None:
+            if input_id is not None:
+                self._update_input(input_id, "unconfirmed")
             return False
         payload = {
             "type": message_type,
             "run_id": self._active_run_id,
             "message": user_message(text, timestamp=time.time()),
         }
+        if input_id is not None:
+            payload["input_id"] = input_id
+            self._update_input(input_id, "received")
         validate_steer_message(payload)
         try:
             await self._transport.send(payload)
@@ -498,6 +522,21 @@ class AgentHost:
         except (WorkerError, ProtocolError):
             await self._drop_core()
             return False
+
+    def _update_input(self, input_id: str, status: str, message: dict[str, Any] | None = None) -> None:
+        notify = self._inputs.get(input_id)
+        if notify is None:
+            return
+        if status == "applied" and message is not None:
+            self.conversation.append(message)
+            self.store.save(self.conversation)
+            del self._inputs[input_id]
+        elif status != "received":
+            # An undelivered update still blocks old proposals, but needs no further notification.
+            self._inputs[input_id] = None
+        self.tool_policy.steering_blocked = bool(self._inputs)
+        self._append_audit("input_status", run_id=self._active_run_id, input_id=input_id, status=status)
+        notify(status)
 
     async def pause(self) -> bool:
         """Interrupt only the model. Keep this conversation's Forge task resumable."""

@@ -50,6 +50,7 @@ CORE_MESSAGE_TYPES = {
     "retry",
     "compaction",
     "queue_update",
+    "input_status",
     "error",
 }
 RUN_STATUSES = {"completed", "failed", "aborted"}
@@ -115,6 +116,15 @@ def validate_core_message(message: dict[str, Any]) -> dict[str, Any]:
         raise ProtocolError(f"unknown Core message type: {message_type!r}")
     if message_type == "ready":
         _protocol_version(message)
+        return message
+    if message_type == "input_status":
+        _required_str(message, "run_id")
+        _required_str(message, "input_id")
+        status = _required_str(message, "status")
+        if status == "applied":
+            validate_history_message(message.get("message"), roles={"user"})
+        elif status not in {"handled", "rejected"}:
+            raise ProtocolError("unknown input status")
         return message
     if message_type == "opened":
         _required_str(message, "conversation_id")

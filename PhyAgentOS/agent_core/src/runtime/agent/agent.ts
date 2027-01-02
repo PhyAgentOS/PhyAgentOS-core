@@ -146,8 +146,11 @@ export interface AgentOptions {
 	identity?: ClientIdentity;
 }
 
+export type AgentMessageGroup = Pick<ReadonlySet<AgentMessage>, "has" | "size">;
+
 class PendingMessageQueue {
 	private messages: AgentMessage[] = [];
+	grouped?: AgentMessageGroup;
 	public mode: QueueMode;
 
 	constructor(mode: QueueMode) {
@@ -165,6 +168,12 @@ class PendingMessageQueue {
 	peek(): AgentMessage[] {
 		if (this.mode === "all") return this.messages.slice();
 		const first = this.messages[0];
+		const grouped = this.grouped;
+		if (first && grouped?.has(first)) {
+			// Keep ordinary inputs in order between batches of corrections.
+			const end = this.messages.findIndex((m) => !grouped.has(m));
+			return this.messages.slice(0, end < 0 ? undefined : end);
+		}
 		return first ? [first] : [];
 	}
 
@@ -174,8 +183,8 @@ class PendingMessageQueue {
 		return drained;
 	}
 
-	clear(): void {
-		this.messages = [];
+	clear(selected?: AgentMessageGroup): void {
+		this.messages = selected ? this.messages.filter((m) => !selected.has(m)) : [];
 	}
 }
 
@@ -309,14 +318,23 @@ export class Agent {
 		this.steeringQueue.enqueue(message);
 	}
 
+	/** The caller owns pending inputs. The queue and session only check membership. */
+	get provisionalSteering(): AgentMessageGroup | undefined {
+		return this.steeringQueue.grouped;
+	}
+
+	set provisionalSteering(messages: AgentMessageGroup | undefined) {
+		this.steeringQueue.grouped = messages;
+	}
+
 	/** Queue a message to run only after the agent would otherwise stop. */
 	followUp(message: AgentMessage): void {
 		this.followUpQueue.enqueue(message);
 	}
 
-	/** Remove all queued steering messages. */
-	clearSteeringQueue(): void {
-		this.steeringQueue.clear();
+	/** Remove selected steering messages, or clear the entire steering queue. */
+	clearSteeringQueue(selected?: AgentMessageGroup): void {
+		this.steeringQueue.clear(selected);
 	}
 
 	/** Remove all queued follow-up messages. */

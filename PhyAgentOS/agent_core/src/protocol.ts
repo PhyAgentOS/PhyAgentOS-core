@@ -137,6 +137,7 @@ export interface PromptMessage {
 export interface SteerMessage {
 	type: "steer";
 	run_id: string;
+	input_id?: string;
 	message: UserMessage;
 }
 
@@ -225,6 +226,15 @@ export interface ReadyWireMessage {
 	type: "ready";
 	protocol_version: number;
 }
+
+export type InputStatusWireMessage = {
+	type: "input_status";
+	run_id: string;
+	input_id: string;
+} & (
+	| { status: "applied"; message: UserMessage }
+	| { status: "rejected" | "handled" }
+);
 
 export interface OpenedWireMessage {
 	type: "opened";
@@ -342,6 +352,7 @@ export interface ErrorWireMessage {
 
 export type OutgoingMessage =
 	| ReadyWireMessage
+	| InputStatusWireMessage
 	| OpenedWireMessage
 	| TextDeltaWireMessage
 	| ThinkingDeltaWireMessage
@@ -383,7 +394,12 @@ export function decodeIncomingMessage(
 		case "prompt":
 			return validatePrompt(parsed);
 		case "steer":
-			return { type: "steer", run_id: requiredString(parsed, "run_id"), message: validatePromptUser(parsed) };
+			return {
+				type: "steer",
+				run_id: requiredString(parsed, "run_id"),
+				message: validatePromptUser(parsed),
+				...(parsed.input_id === undefined ? {} : { input_id: requiredString(parsed, "input_id") }),
+			};
 		case "follow_up":
 			return { type: "follow_up", run_id: requiredString(parsed, "run_id"), message: validatePromptUser(parsed) };
 		case "compact":
