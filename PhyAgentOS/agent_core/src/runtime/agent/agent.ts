@@ -146,17 +146,18 @@ export interface AgentOptions {
 	identity?: ClientIdentity;
 }
 
+export type AgentMessageGroup = Pick<ReadonlySet<AgentMessage>, "has" | "size">;
+
 class PendingMessageQueue {
 	private messages: AgentMessage[] = [];
-	readonly grouped = new Set<AgentMessage>();
+	grouped?: AgentMessageGroup;
 	public mode: QueueMode;
 
 	constructor(mode: QueueMode) {
 		this.mode = mode;
 	}
 
-	enqueue(message: AgentMessage, grouped = false): void {
-		if (grouped) this.grouped.add(message);
+	enqueue(message: AgentMessage): void {
 		this.messages.push(message);
 	}
 
@@ -167,9 +168,10 @@ class PendingMessageQueue {
 	peek(): AgentMessage[] {
 		if (this.mode === "all") return this.messages.slice();
 		const first = this.messages[0];
-		if (first && this.grouped.has(first)) {
+		const grouped = this.grouped;
+		if (first && grouped?.has(first)) {
 			// Keep ordinary inputs in order between batches of corrections.
-			const end = this.messages.findIndex((m) => !this.grouped.has(m));
+			const end = this.messages.findIndex((m) => !grouped.has(m));
 			return this.messages.slice(0, end < 0 ? undefined : end);
 		}
 		return first ? [first] : [];
@@ -181,7 +183,7 @@ class PendingMessageQueue {
 		return drained;
 	}
 
-	clear(selected?: ReadonlySet<AgentMessage>): void {
+	clear(selected?: AgentMessageGroup): void {
 		this.messages = selected ? this.messages.filter((m) => !selected.has(m)) : [];
 	}
 }
@@ -312,17 +314,17 @@ export class Agent {
 	}
 
 	/** Queue a message to be injected after the current assistant turn finishes. */
-	steer(message: AgentMessage, grouped = false): void {
-		this.steeringQueue.enqueue(message, grouped);
+	steer(message: AgentMessage): void {
+		this.steeringQueue.enqueue(message);
 	}
 
-	/** Batched inputs are provisional until the request projection accepts them. */
-	get provisionalSteering(): ReadonlySet<AgentMessage> {
+	/** The caller owns pending inputs. The queue and session only check membership. */
+	get provisionalSteering(): AgentMessageGroup | undefined {
 		return this.steeringQueue.grouped;
 	}
 
-	finishSteering(message: AgentMessage): void {
-		this.steeringQueue.grouped.delete(message);
+	set provisionalSteering(messages: AgentMessageGroup | undefined) {
+		this.steeringQueue.grouped = messages;
 	}
 
 	/** Queue a message to run only after the agent would otherwise stop. */
@@ -331,7 +333,7 @@ export class Agent {
 	}
 
 	/** Remove selected steering messages, or clear the entire steering queue. */
-	clearSteeringQueue(selected?: ReadonlySet<AgentMessage>): void {
+	clearSteeringQueue(selected?: AgentMessageGroup): void {
 		this.steeringQueue.clear(selected);
 	}
 

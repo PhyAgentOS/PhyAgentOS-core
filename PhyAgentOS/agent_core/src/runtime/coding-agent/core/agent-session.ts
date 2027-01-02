@@ -22,6 +22,7 @@ import {
 	type AgentContext,
 	type AgentEvent,
 	type AgentMessage,
+	type AgentMessageGroup,
 	type AgentState,
 	type AgentTool,
 	type AgentToolCallOutcome,
@@ -857,7 +858,7 @@ export class AgentSession {
 				const pending = this.agent.provisionalSteering;
 				const canonicalContext = {
 					...request.context,
-					messages: pending.size
+					messages: pending?.size
 						? [...projection.messages, ...request.context.messages.filter((m) => pending.has(m))]
 						: projection.messages,
 					// Messages declare the provider-visible loadout; context.tools keeps executable implementations.
@@ -1216,7 +1217,7 @@ export class AgentSession {
 		if (event.type === "message_end") {
 			// Context extensions may still exclude this input. Persist it only
 			// when the caller confirms the actual request, after those hooks.
-			if (this.agent.provisionalSteering.has(event.message)) return;
+			if (this.agent.provisionalSteering?.has(event.message)) return;
 			let entryId: string | undefined;
 			// Check if this is a custom message from extensions
 			if (event.message.role === "custom") {
@@ -2376,8 +2377,8 @@ export class AgentSession {
 	 * before the next LLM call.
 	 * Expands skill commands and prompt templates. Errors on extension commands.
 	 * @param images Optional image attachments to include with the message
-	 * @param options Input source defaults to interactive. onBatchInput opts into
-	 * grouped delivery. The owner must commit or discard each provisional message.
+	 * @param options Input source defaults to interactive. onBatchInput registers
+	 * the processed message in the caller's provisional steering group before enqueue.
 	 * @throws Error if text is an extension command
 	 */
 	async steer(
@@ -2419,7 +2420,7 @@ export class AgentSession {
 		onBatchInput?.(message);
 		this._steeringMessages.push(message);
 		this._emitQueueUpdate();
-		this.agent.steer(message, onBatchInput !== undefined);
+		this.agent.steer(message);
 	}
 
 	/**
@@ -2438,14 +2439,12 @@ export class AgentSession {
 	}
 
 	commitSteering(message: UserMessage): void {
-		this.agent.finishSteering(message);
 		this._entryIdsByMessage.set(message, this.sessionManager.appendMessage(message));
 	}
 
 	/** Withdraw only unconsumed corrections owned by the caller. */
-	discardSteering(messages: ReadonlySet<AgentMessage>): void {
+	discardSteering(messages: AgentMessageGroup): void {
 		this.agent.clearSteeringQueue(messages);
-		for (const message of messages) this.agent.finishSteering(message);
 		this._steeringMessages = this._steeringMessages.filter((m) => !messages.has(m));
 		this.agent.state.messages = this.agent.state.messages.filter((m) => !messages.has(m));
 		this._emitQueueUpdate();

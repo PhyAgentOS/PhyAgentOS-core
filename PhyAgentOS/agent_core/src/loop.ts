@@ -124,7 +124,7 @@ interface PendingLocalToolAuthorization {
 interface ActiveRun {
 	runId: string;
 	// Only prompt runs take corrections.
-	pendingInputs?: Map<string, RuntimeUserMessage>;
+	pendingInputs?: Map<RuntimeUserMessage, string>;
 	steering?: "applied" | "answered" | "checked";
 	modelInFlight?: boolean;
 	hasTaskResult?: boolean;
@@ -209,9 +209,9 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 		signal?.throwIfAborted();
 		const history = session.messages;
 		let next = 0;
-		for (const [id, item] of run.pendingInputs) {
+		for (const [item, id] of run.pendingInputs) {
 			if (!history.includes(item)) continue; // still queued
-			run.pendingInputs.delete(id);
+			run.pendingInputs.delete(item);
 			const receipt = { type: "input_status" as const, run_id: run.runId, input_id: id };
 			const match = messages.findIndex((m, i) =>
 				i >= next && m.role === "user" && m.timestamp === item.timestamp && isDeepStrictEqual(m, item));
@@ -297,7 +297,7 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 						const result = await context.session.steer(text, attachments, {
 							onBatchInput: (item) => {
 								if (run !== active || run.aborted) throw new Error("Run ended during input");
-								inputs.set(inputId, item);
+								inputs.set(item, inputId);
 							},
 						});
 						if (active !== run || run.aborted) return;
@@ -560,16 +560,27 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 				...customTools.map((tool) => tool.name),
 			]),
 		]);
-		// A progress report may be plain text with no tool call, which normally
-		// ends the loop. Allow one more decision on an observed live action,
-		// without inventing a user message or authorizing a new start.
 		const finishTurn = nextSession.agent.finishTurn;
 		nextSession.agent.finishTurn = async (turn, signal) => {
+			const run = active;
+			const { stopReason } = turn.message;
+			if (run) {
+				// Keep ordered results across reply interruptions, which restart the inner loop.
+				for (const result of turn.toolResults) {
+					const { details } = result;
+					run.hasTaskResult ||= isRecordValue(details) &&
+						(typeof details.task_id === "string" || details.semantics === "action");
+					if (!isSuccessfulRead(result)) run.lastNonRead = result;
+				}
+				if (run.steering === "applied" && stopReason !== "error" && stopReason !== "aborted") {
+					run.steering = "answered";
+				}
+			}
 			const decision = await finishTurn?.(turn, signal);
 			if (decision) return decision;
-			const run = active;
+			// After a plain progress report, allow one more decision on a live action.
 			if (!run || run.steering !== "answered" || run.aborted || signal?.aborted ||
-				turn.message.stopReason !== "stop" || turn.toolResults.length) return;
+				stopReason !== "stop" || turn.toolResults.length) return;
 			const last = run.lastNonRead;
 			if (!last || last.isError || !isRecordValue(last.details)) return;
 			const { semantics, terminal, status, invocation_id } = last.details;
@@ -831,6 +842,7 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 		}
 		const { text, images } = userPromptInput(prompt);
 		run.pendingInputs = new Map();
+		current.session.agent.provisionalSteering = run.pendingInputs;
 		let status: "completed" | "failed" | "aborted" = "completed";
 		let error: string | undefined;
 		try {
@@ -851,7 +863,8 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 			status = "failed";
 			error = errorText(caught);
 		} finally {
-			if (run.pendingInputs.size) current.session.discardSteering(new Set(run.pendingInputs.values()));
+			current.session.agent.provisionalSteering = undefined;
+			if (run.pendingInputs.size) current.session.discardSteering(run.pendingInputs);
 			for (const pending of run.pending.values()) {
 				pending.reject(new Error("run settled"));
 			}
@@ -914,20 +927,9 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 				return;
 			}
 			case "message_end": {
-				if (event.message.role === "toolResult") {
-					// A reply interruption restarts the inner loop. Keep results in call order for this run.
-					const { details } = event.message;
-					run.hasTaskResult ||= isRecordValue(details) &&
-						(typeof details.task_id === "string" || details.semantics === "action");
-					if (!isSuccessfulRead(event.message)) run.lastNonRead = event.message;
-				}
 				if (event.message.role !== "assistant") return;
 				run.modelInFlight = false;
 				const assistant = event.message as RuntimeAssistantMessage;
-				// Keep the steering cue on retries until the model replies.
-				if (run.steering === "applied" && assistant.stopReason !== "error" && assistant.stopReason !== "aborted") {
-					run.steering = "answered";
-				}
 				run.lastAssistant = assistant;
 				const toolCalls = assistantToolCalls(assistant);
 				send({
